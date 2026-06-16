@@ -57,8 +57,47 @@ CREATE TABLE IF NOT EXISTS ingest_results (
     created_at TEXT DEFAULT (datetime('now')),
     merge_action TEXT,
     segment_count INTEGER DEFAULT 1,
-    segments_json TEXT
+    segments_json TEXT,
+    info_density REAL,
+    analytical_depth REAL,
+    uniqueness REAL,
+    novelty REAL,
+    timeliness REAL,
+    overall_score REAL
 );
+
+-- ADR-001: Trigger to auto-compute overall_score from five dimension columns.
+-- SQLite does not support ALTER TABLE ADD COLUMN ... GENERATED ALWAYS AS STORED,
+-- so we use triggers instead. Works uniformly for new and existing databases.
+DROP TRIGGER IF EXISTS trg_overall_score_insert;
+CREATE TRIGGER trg_overall_score_insert
+AFTER INSERT ON ingest_results
+FOR EACH ROW
+WHEN NEW.overall_score IS NULL
+BEGIN
+    UPDATE ingest_results SET overall_score = (
+        COALESCE(NEW.info_density, 0) +
+        COALESCE(NEW.analytical_depth, 0) +
+        COALESCE(NEW.uniqueness, 0) +
+        COALESCE(NEW.novelty, 0) +
+        COALESCE(NEW.timeliness, 0)
+    ) / 5.0 WHERE id = NEW.id;
+END;
+
+DROP TRIGGER IF EXISTS trg_overall_score_update;
+CREATE TRIGGER trg_overall_score_update
+AFTER UPDATE OF info_density, analytical_depth, uniqueness, novelty, timeliness
+ON ingest_results
+FOR EACH ROW
+BEGIN
+    UPDATE ingest_results SET overall_score = (
+        COALESCE(NEW.info_density, 0) +
+        COALESCE(NEW.analytical_depth, 0) +
+        COALESCE(NEW.uniqueness, 0) +
+        COALESCE(NEW.novelty, 0) +
+        COALESCE(NEW.timeliness, 0)
+    ) / 5.0 WHERE id = NEW.id;
+END;
 
 CREATE INDEX IF NOT EXISTS idx_status ON ingest_tasks(status);
 CREATE INDEX IF NOT EXISTS idx_filepath ON ingest_tasks(filepath);
@@ -113,12 +152,65 @@ class TaskQueue:
             ("ingest_results", "merge_action", "TEXT"),
             ("ingest_results", "segment_count", "INTEGER DEFAULT 1"),
             ("ingest_results", "segments_json", "TEXT"),
+            # ADR-001: five-dimensional source_quality
+            ("ingest_results", "info_density", "REAL"),
+            ("ingest_results", "analytical_depth", "REAL"),
+            ("ingest_results", "uniqueness", "REAL"),
+            ("ingest_results", "novelty", "REAL"),
+            ("ingest_results", "timeliness", "REAL"),
         ]
         for table, column, col_type in migrations:
             try:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
             except sqlite3.OperationalError:
                 pass  # Column already exists
+
+        # ADR-001: overall_score column
+        # SQLite does NOT support ALTER TABLE ADD COLUMN ... GENERATED ALWAYS AS STORED.
+        # Generated columns only work at CREATE TABLE time. As a workaround, we:
+        #   1. Add overall_score as a plain REAL column
+        #   2. Create a trigger to auto-compute it on INSERT and UPDATE
+        try:
+            self._conn.execute(
+                "ALTER TABLE ingest_results ADD COLUMN overall_score REAL"
+            )
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
+        # Trigger: auto-compute overall_score from the five dimension columns.
+        # Equivalent to GENERATED ALWAYS AS ((d1+...+d5)/5.0) STORED.
+        self._conn.executescript("""
+            DROP TRIGGER IF EXISTS trg_overall_score_insert;
+            CREATE TRIGGER trg_overall_score_insert
+            AFTER INSERT ON ingest_results
+            FOR EACH ROW
+            WHEN NEW.overall_score IS NULL
+            BEGIN
+                UPDATE ingest_results SET overall_score = (
+                    COALESCE(NEW.info_density, 0) +
+                    COALESCE(NEW.analytical_depth, 0) +
+                    COALESCE(NEW.uniqueness, 0) +
+                    COALESCE(NEW.novelty, 0) +
+                    COALESCE(NEW.timeliness, 0)
+                ) / 5.0 WHERE id = NEW.id;
+            END;
+
+            DROP TRIGGER IF EXISTS trg_overall_score_update;
+            CREATE TRIGGER trg_overall_score_update
+            AFTER UPDATE OF info_density, analytical_depth, uniqueness, novelty, timeliness
+            ON ingest_results
+            FOR EACH ROW
+            BEGIN
+                UPDATE ingest_results SET overall_score = (
+                    COALESCE(NEW.info_density, 0) +
+                    COALESCE(NEW.analytical_depth, 0) +
+                    COALESCE(NEW.uniqueness, 0) +
+                    COALESCE(NEW.novelty, 0) +
+                    COALESCE(NEW.timeliness, 0)
+                ) / 5.0 WHERE id = NEW.id;
+            END;
+        """)
+
         self._conn.commit()
 
     def init_queue(self, filepaths: list[str], priority_fn=None):
