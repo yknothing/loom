@@ -41,11 +41,9 @@ STATE_FILE = data_dir() / "reflector-state.json"
 
 
 def _read_api_key(provider: str = "xiaomimimo") -> str:
-    import pathlib
-    auth_path = pathlib.Path.home() / ".openclaw/agents/leader/agent/auth-profiles.json"
-    with open(auth_path) as f:
-        auth = json.load(f)
-    return auth["profiles"][f"{provider}:default"]["key"]
+    """Resolve API key via providers module (single source of truth)."""
+    from .providers import resolve_api_key
+    return resolve_api_key(provider)
 
 
 PROVIDERS = {

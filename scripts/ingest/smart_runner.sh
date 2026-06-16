@@ -42,41 +42,7 @@ conn.close()
 }
 
 probe_mimo() {
-    python3 -c "
-import urllib.request, os, time, json
-
-# Read API key to verify auth validity, not just connectivity
-key = ''
-try:
-    import pathlib
-    auth_path = pathlib.Path.home() / '.openclaw/agents/leader/agent/auth-profiles.json'
-    with open(auth_path) as f:
-        auth = json.load(f)
-    key = auth.get('profiles', {}).get('xiaomimimo:default', {}).get('key', '')
-except Exception:
-    pass
-
-url = 'https://token-plan-sgp.xiaomimimo.com/v1/models'
-req = urllib.request.Request(url)
-req.add_header('Content-Type', 'application/json')
-if key:
-    req.add_header('Authorization', f'Bearer {key}')
-t0 = time.time()
-try:
-    resp = urllib.request.urlopen(req, timeout=15)
-    elapsed = (time.time() - t0) * 1000
-    print(f'OK {resp.status} {elapsed:.0f}ms')
-except urllib.error.HTTPError as e:
-    elapsed = (time.time() - t0) * 1000
-    if e.code in (403, 429):
-        print(f'OK {e.code} {elapsed:.0f}ms (rate-limited/forbidden = server reachable)')
-    elif e.code == 401:
-        print(f'FAIL HTTP 401 (invalid API key — check Mimo token)')
-    else:
-        print(f'FAIL HTTP {e.code}')
-except Exception as e:
-    print(f'FAIL {type(e).__name__}: {str(e)[:80]}')
-" 2>&1
+    python3 "$SCRIPT_DIR/ingest/probe.py" mimo 2>&1
 }
 
 run_batch() {

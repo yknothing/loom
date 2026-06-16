@@ -1,0 +1,17 @@
+#!/bin/bash
+# pre-commit — Git pre-commit hook for loom
+# Installed via: git config core.hooksPath .githooks
+set -euo pipefail
+
+echo "🔒 pre-commit: Running guard checks..."
+
+# Run guard.sh
+if ! bash scripts/guard.sh; then
+    echo ""
+    echo "❌ Commit blocked: guard violations found."
+    echo "   Fix violations before committing."
+    exit 1
+fi
+
+echo ""
+echo "✅ pre-commit checks passed."
