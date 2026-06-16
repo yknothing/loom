@@ -202,29 +202,53 @@ class TaskQueue:
         self._conn.commit()
 
     def fail_task(self, task_id: int, error: str):
-        """Mark task failed, increment retry count. If under max, reset to pending."""
+        """Mark task failed with error classification.
+
+        Uses error_classifier to determine retry strategy:
+          TRANSIENT   → retry immediately (reset to pending, backoff)
+          RECOVERABLE → retry later (mark failed, DLQ will retry)
+          PERMANENT   → dead letter (mark failed, never retry, report as risk)
+        """
+        from .error_classifier import classify, ErrorType
+
+        etype = classify(error)
         row = self._conn.execute(
             "SELECT retry_count, max_retries FROM ingest_tasks WHERE id = ?",
             (task_id,)
         ).fetchone()
 
-        if row and row["retry_count"] < row["max_retries"]:
+        if etype == ErrorType.TRANSIENT and row and row["retry_count"] < row["max_retries"]:
+            # Retry immediately with backoff
             self._conn.execute("""
                 UPDATE ingest_tasks
                 SET status = 'pending',
                     retry_count = retry_count + 1,
                     error_message = ?,
+                    error_type = ?,
                     started_at = NULL
                 WHERE id = ?
-            """, (error, task_id))
+            """, (error, etype.value, task_id))
+        elif etype == ErrorType.RECOVERABLE and row and row["retry_count"] < row["max_retries"]:
+            # Retry later via DLQ (different provider, longer timeout)
+            self._conn.execute("""
+                UPDATE ingest_tasks
+                SET status = 'failed',
+                    retry_count = retry_count + 1,
+                    error_message = ?,
+                    error_type = ?,
+                    completed_at = datetime('now')
+                WHERE id = ?
+            """, (error, etype.value, task_id))
         else:
+            # PERMANENT or retries exhausted → dead letter
             self._conn.execute("""
                 UPDATE ingest_tasks
                 SET status = 'failed',
                     error_message = ?,
+                    error_type = ?,
                     completed_at = datetime('now')
                 WHERE id = ?
-            """, (error, task_id))
+            """, (error, etype.value, task_id))
         self._conn.commit()
 
     def reject_task(self, task_id: int, reason: str):
