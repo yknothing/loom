@@ -1,12 +1,24 @@
 #!/bin/bash
-# smart_runner.sh — Auto-rotating ingest runner
-# Strategy: Mimo priority → Kimi fallback → 10min poll when both fail
-# Bypasses proxy for Mimo (direct connect), uses proxy for Kimi
+# smart_runner.sh — Ingest runner
+# Strategy: Mimo V2.5 Pro only (Bruce's rule)
+# Uses system HTTPS_PROXY for Mimo SGP connectivity
 
 set -euo pipefail
-cd "$(dirname "$0")/../.."
 
-DB="data/task-queue.db"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOOM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$LOOM_ROOT"
+
+# Resolve DB path from config/loom.yml (same as full-pipeline.sh)
+DB=$(python3 -c "
+import yaml, sys
+p = '$LOOM_ROOT/config/loom.yml'
+if __import__('pathlib').Path(p).exists():
+    d = yaml.safe_load(open(p))
+    print(d.get('db_path', '$LOOM_ROOT/data/task-queue.db'))
+else:
+    print('$LOOM_ROOT/data/task-queue.db')
+")
 LOG="/tmp/ingest-smart.log"
 MAX_BATCH=200
 DELAY=5
@@ -29,28 +41,17 @@ conn.close()
 "
 }
 
-probe_provider() {
-    local prov="$1"
+probe_mimo() {
     python3 -c "
-import urllib.request, os, time, json
+import urllib.request, os, time
 
-prov = '$prov'
-if prov == 'mimo':
-    # Direct connect, no proxy
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    url = 'https://token-plan-sgp.xiaomimimo.com/v1/models'
-else:
-    opener = None
-    url = 'https://api.kimi.com/coding/v1/models'
-
+# Mimo MUST use system proxy (HTTPS_PROXY env) — NEVER ProxyHandler({})
+url = 'https://token-plan-sgp.xiaomimimo.com/v1/models'
 req = urllib.request.Request(url)
 req.add_header('Content-Type', 'application/json')
 t0 = time.time()
 try:
-    if opener:
-        resp = opener.open(req, timeout=10)
-    else:
-        resp = urllib.request.urlopen(req, timeout=10)
+    resp = urllib.request.urlopen(req, timeout=15)
     elapsed = (time.time() - t0) * 1000
     print(f'OK {resp.status} {elapsed:.0f}ms')
 except urllib.error.HTTPError as e:
@@ -96,10 +97,9 @@ while true; do
     fi
     
     echo "" | tee -a "$LOG"
-    echo "⏳ $pending pending | Probing providers... ($(date +%H:%M:%S))" | tee -a "$LOG"
+    echo "⏳ $pending pending | Probing Mimo... ($(date +%H:%M:%S))" | tee -a "$LOG"
     
-    # Try Mimo first
-    result=$(probe_provider "mimo")
+    result=$(probe_mimo)
     echo "  Mimo probe: $result" | tee -a "$LOG"
     
     if echo "$result" | grep -q "^OK"; then
@@ -109,20 +109,9 @@ while true; do
         continue
     fi
     
-    # Fallback to Kimi
-    result=$(probe_provider "kimi")
-    echo "  Kimi probe: $result" | tee -a "$LOG"
-    
-    if echo "$result" | grep -q "^OK"; then
-        echo "  → Using Kimi" | tee -a "$LOG"
-        run_batch "kimi"
-        consecutive_failures=0
-        continue
-    fi
-    
-    # Both failed
+    # Mimo unavailable — wait and retry (no fallback provider)
     consecutive_failures=$((consecutive_failures + 1))
-    echo "🔴 Both providers failed ($consecutive_failures consecutive) — waiting 10min" | tee -a "$LOG"
+    echo "🔴 Mimo probe failed ($consecutive_failures consecutive) — waiting 10min" | tee -a "$LOG"
     sleep 600
 done
 

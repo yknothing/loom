@@ -13,7 +13,7 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+export SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # ── Load paths from config/loom.yml ──────────────────────────
 _cfg() {
@@ -80,7 +80,7 @@ log ""
 # Step 1: Fetch RSS
 # ────────────────────────────────────────────
 log "📥 Step 1/5: Fetching RSS feeds..."
-FETCH_OUTPUT=$(python3 "$SCRIPT_DIR/rss-fetch.py" --timeout 20 2>&1) && FETCH_RC=$? || FETCH_RC=$?
+FETCH_OUTPUT=$(python3 "$SCRIPT_DIR/rss-fetch.py" --timeout 20 --raw-dir "$RAW_DIR" 2>&1) && FETCH_RC=$? || FETCH_RC=$?
 echo "$FETCH_OUTPUT" | tee -a "$PIPELINE_LOG"
 
 if [ $FETCH_RC -ne 0 ]; then
@@ -98,34 +98,32 @@ log ""
 # ────────────────────────────────────────────
 log "📋 Step 2/5: Enqueueing new raw files..."
 
-ENQUEUE_OUTPUT=$(python3 - <<'PYEOF' 2>&1) && ENQ_RC=$? || ENQ_RC=$?
+ENQUEUE_OUTPUT=$(python3 -c "
 import sys, os
-sys.path.insert(0, os.environ["SCRIPT_DIR"])
+sys.path.insert(0, os.environ['SCRIPT_DIR'])
 from pathlib import Path
 from ingest.task_queue import TaskQueue
 from ingest.config import db_path, raw_dir
 
-RAW_DIR = raw_dir() / "rss"
+RAW_DIR = raw_dir() / 'rss'
 DB_PATH = db_path()
 
 queue = TaskQueue(str(DB_PATH))
-
-# Find all .md files in raw/rss/
-raw_files = sorted(str(f.resolve()) for f in RAW_DIR.glob("*.md"))
-print(f"Found {len(raw_files)} raw files")
+raw_files = sorted(str(f.resolve()) for f in RAW_DIR.glob('*.md'))
+print(f'Found {len(raw_files)} raw files')
 
 added, skipped = queue.init_queue(raw_files)
 stats = queue.stats()
 queue.close()
 
-print(f"Enqueued: {added} new | Skipped: {skipped} existing")
-print(f"Queue: pending={stats['pending']}, done={stats['done']}, total={stats['total']}")
+print(f'Enqueued: {added} new | Skipped: {skipped} existing')
+print(f'Queue: pending={stats[\"pending\"]}, done={stats[\"done\"]}, total={stats[\"total\"]}')
 
 if stats['pending'] == 0:
-    print("✅ No new articles to ingest")
+    print('✅ No new articles to ingest')
 else:
-    print(f"📥 {stats['pending']} articles ready for ingest")
-PYEOF
+    print(f'📥 {stats[\"pending\"]} articles ready for ingest')
+" 2>&1) && ENQ_RC=$? || ENQ_RC=$?
 
 echo "$ENQUEUE_OUTPUT" | tee -a "$PIPELINE_LOG"
 
@@ -207,20 +205,44 @@ log ""
 # ────────────────────────────────────────────
 log "📰 Step 5/5: Generating curated digest..."
 
-DIGEST_OUTPUT=$(python3 - <<'PYEOF' 2>&1) && DIG_RC=$? || DIG_RC=$?
-import sys, os, json
-sys.path.insert(0, os.environ["SCRIPT_DIR"])
-from curator import generate_digest
+DAILY_DIR="$WIKI_DIR/daily"
+mkdir -p "$DAILY_DIR"
+TODAY_DIGEST="$DAILY_DIR/$(date +%Y-%m-%d).md"
 
-digest = generate_digest(top_n=10)
+DIGEST_OUTPUT=$(python3 -c "
+import sys, os
+sys.path.insert(0, os.environ['SCRIPT_DIR'])
+from curator import generate_digest, load_digest_state, save_digest_state
+from datetime import datetime
+
+# Use --since-last to avoid repeating articles across days
+since_ts = load_digest_state()
+if since_ts:
+    from curator import get_curated_articles_since
+    articles = get_curated_articles_since(since_ts, top_n=10)
+    if articles:
+        from curator import _format_digest
+        digest = _format_digest(articles, subtitle=f'Since {since_ts}')
+        save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    else:
+        # Fall back to 7-day window if no new articles since last digest
+        digest = generate_digest(top_n=10)
+        save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+else:
+    digest = generate_digest(top_n=10)
+    save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
 print(digest)
-PYEOF
+" 2>&1) && DIG_RC=$? || DIG_RC=$?
 
 echo "$DIGEST_OUTPUT" | tee -a "$PIPELINE_LOG"
 
 if [ $DIG_RC -ne 0 ]; then
     log "⚠️  Digest generation failed (rc=$DIG_RC)"
     FAILED=$((FAILED | 16))
+else
+    # Persist digest to wiki/daily/ so cron agent can read it
+    echo "$DIGEST_OUTPUT" > "$TODAY_DIGEST"
+    log "   📄 Digest saved to $TODAY_DIGEST"
 fi
 log ""
 
@@ -239,7 +261,8 @@ conn.close()
 ")
 
 if [ "$DONE_COUNT" -ge 5 ]; then
-    REFLECT_OUTPUT=$(cd "$DATA_ROOT/.." && python3 scripts/ingest/reflector.py --articles 30 --provider kimi 2>&1) && REFLECT_RC=$? || REFLECT_RC=$?
+    # Use Mimo for reflector (Kimi billing limit reached as of 2026-06-15)
+    REFLECT_OUTPUT=$(python3 "$SCRIPT_DIR/ingest/reflector.py" --articles 30 --provider mimo 2>&1) && REFLECT_RC=$? || REFLECT_RC=$?
     echo "$REFLECT_OUTPUT" | tee -a "$PIPELINE_LOG"
 
     if [ $REFLECT_RC -ne 0 ]; then

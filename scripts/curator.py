@@ -328,10 +328,7 @@ def _format_digest(articles: list[dict], subtitle: str) -> str:
     lines.append("")
 
     for i, art in enumerate(articles, 1):
-        score = art["quality_score"]
-        score_emoji = "⭐" if score >= 0.8 else "📌" if score >= 0.6 else "📎"
-
-        lines.append(f"**{i}. {art['title']}** {score_emoji}")
+        lines.append(f"**{i}. {art['title']}**")
         if art.get("title_zh") and art["title_zh"] != art["title"]:
             lines.append(f"   _{art['title_zh']}_")
 
@@ -341,12 +338,11 @@ def _format_digest(articles: list[dict], subtitle: str) -> str:
 
         summary = art.get("summary", "")
         if summary:
-            if len(summary) > 150:
-                summary = summary[:150] + "…"
+            if len(summary) > 400:
+                summary = summary[:400] + "…"
             lines.append(f"   📝 {summary}")
 
         meta = [
-            f"质量: {score:.1%}",
             f"分类: {art.get('category', '?')}",
             f"日期: {art.get('pub_date', '?')}",
         ]

@@ -1,22 +1,181 @@
-# RSS/Atom feed sources for Loom
+# Cognitive Flywheel RSS Feeds
+# Based on Karpathy's recommended HN Top 100 blogs
+# AI/tech-focused selection
+
 feeds:
   - name: Simon Willison
     url: https://simonwillison.net/atom/everything/
     category: ai
     priority: high
-  - name: Hacker News Best
-    url: https://hnrss.org/best
+
+  - name: Krebs on Security
+    url: https://krebsonsecurity.com/feed/
+    category: security
+    priority: high
+
+  # antirez.com/feed/ returns 404 — removed
+
+  - name: Mitchell Hashimoto
+    url: https://mitchellh.com/feed.xml
     category: engineering
-    priority: medium
-  - name: Ars Technica
-    url: https://feeds.arstechnica.com/arstechnica/index
+    priority: high
+
+  - name: Overreacted (Dan Abramov)
+    url: https://overreacted.io/rss.xml
+    category: engineering
+    priority: high
+
+  - name: Matklad (Aleksey Kladov)
+    url: https://matklad.github.io/feed.xml
+    category: engineering
+    priority: high
+
+  # paulgraham.com/rss.html is HTML, not a real feed — skip (essays available via other sources)
+
+  - name: Dwarkesh Patel
+    url: https://dwarkesh.com/feed.xml
+    category: ai
+    priority: high
+
+  # minimaxir.com/feed.xml returns 404 — removed
+
+  - name: Gary Marcus
+    url: https://garymarcus.substack.com/feed
+    category: ai
+    priority: high
+
+  - name: Construction Physics
+    url: https://construction-physics.com/feed.xml
     category: science
     priority: medium
-  - name: MIT Technology Review
-    url: https://www.technologyreview.com/feed/
+
+  - name: Hillel Wayne
+    url: https://buttondown.com/hillelwayne/rss
+    category: engineering
+    priority: high
+
+  - name: Gwern Branwen
+    url: https://gwern.net/feed.xml
     category: ai
     priority: medium
-  - name: The Verge
-    url: https://www.theverge.com/rss/index.xml
-    category: culture
+
+  - name: Jim Nielsen
+    url: https://blog.jim-nielsen.com/feed.xml
+    category: engineering
+    priority: medium
+
+  - name: Geoffrey Litt
+    url: https://geoffreylitt.com/feed.xml
+    category: ai
+    priority: medium
+
+  - name: Righto (Ken Shirriff)
+    url: https://www.righto.com/feeds/posts/default
+    category: engineering
+    priority: medium
+
+  - name: Armin Ronacher
+    url: https://lucumr.pocoo.org/feed.atom
+    category: engineering
+    priority: medium
+
+  - name: Xe Iaso
+    url: https://xeiaso.net/blog.rss
+    category: engineering
+    priority: medium
+
+  - name: Rachel by the Bay
+    url: https://rachelbythebay.com/w/atom.xml
+    category: engineering
+    priority: medium
+
+  - name: Bernstein Bear (Max Bernstein)
+    url: https://bernsteinbear.com/feed.xml
+    category: engineering
+    priority: medium
+
+  - name: Bert Hubert
+    url: https://berthub.eu/articles/index.xml
+    category: engineering
+    priority: medium
+
+  - name: Troy Hunt
+    url: https://troyhunt.com/feed/
+    category: security
+    priority: high
+
+  - name: Works on My Machine
+    url: https://worksonmymachine.substack.com/feed
+    category: engineering
+    priority: medium
+
+  - name: Susam Pal
+    url: https://susam.net/feed.xml
+    category: engineering
     priority: low
+
+  - name: Entropic Thoughts (Travis Downing)
+    url: https://entropicthoughts.com/feed
+    category: engineering
+    priority: low
+
+  - name: Terrible Software
+    url: https://terriblesoftware.org/feed/
+    category: engineering
+    priority: low
+
+  - name: Eli Bendersky
+    url: https://eli.thegreenplace.net/feeds/all.atom.xml
+    category: engineering
+    priority: high
+
+  - name: Daring Fireball
+    url: https://daringfireball.net/feeds/main
+    category: tech
+    priority: medium
+
+  - name: Lcamtuf (Michal Zalewski)
+    url: https://lcamtuf.substack.com/feed
+    category: security
+    priority: medium
+
+  - name: Jeff Geerling
+    url: https://www.jeffgeerling.com/blog.xml
+    category: engineering
+    priority: medium
+
+  - name: Ben Evans
+    url: https://ben-evans.com/feed
+    category: tech
+    priority: medium
+
+  # bytepawn.com unreachable — removed
+
+  - name: Dan Luu
+    url: https://danluu.com/atom.xml
+    category: engineering
+    priority: high
+
+  - name: Julia Evans
+    url: https://jvns.ca/atom.xml
+    category: engineering
+    priority: high
+
+  - name: Charl Botha
+    url: https://charlbotha.com/feed/
+    category: ai
+    priority: low
+
+  # codeahoy.com/feed/ returns 404 — removed
+
+  # blog.neutralsapien.com unreachable — removed
+
+  - name: The Pragmatic Engineer (Gergely Orosz)
+    url: https://blog.pragmaticengineer.com/rss/
+    category: engineering
+    priority: high
+
+  - name: NVIDIA Technical Blog
+    url: https://developer.nvidia.com/blog/feed/
+    category: ai
+    priority: high

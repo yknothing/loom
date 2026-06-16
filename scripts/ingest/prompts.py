@@ -21,8 +21,8 @@ ARTICLE_PROMPT_TEMPLATE = (
     "## 输出要求\n"
     '请输出以下 JSON 结构(不要包含 markdown 代码块标记):\n\n'
     '{{\n'
-    '  "title_zh": "简洁的中文标题",\n'
-    '  "title_en": "Original English Title",\n'
+    '  "title_zh": "信息丰富的中文标题（15-30字），包含文章的核心主题和关键信息",\n'
+    '  "title_en": "Descriptive English title capturing the article core topic and key angle",\n'
     '  "summary_zh": "3-5句话的深度中文摘要。抓住核心论点、关键数据、独特洞察。不要简单复述,要提炼出文章的真正价值。",\n'
     '  "category": "从以下选择最匹配的一个: ai, engineering, business, science, culture, opinion, security, hardware, other",\n'
     '  "tags": ["tag1", "tag2", "tag3", "tag4", "tag5"],\n'
@@ -127,8 +127,8 @@ SYNTHESIS_PROMPT_TEMPLATE = (
     "## 输出要求\n"
     "请输出以下 JSON 结构(不要包含 markdown 代码块标记):\n\n"
     '{{\n'
-    '  "title_zh": "简洁的中文标题",\n'
-    '  "title_en": "Original English Title",\n'
+    '  "title_zh": "信息丰富的中文标题（15-30字），包含文章的核心主题和关键信息",\n'
+    '  "title_en": "Descriptive English title capturing the article core topic and key angle",\n'
     '  "summary_zh": "3-5句话的深度中文摘要。抓住核心论点、关键数据、独特洞察。不要简单复述,要提炼出文章的真正价值。参考Stage 1分析中的key_claims增强摘要深度。",\n'
     '  "category": "从以下选择最匹配的一个: ai, engineering, business, science, culture, opinion, security, hardware, other",\n'
     '  "tags": ["tag1", "tag2", "tag3", "tag4", "tag5"],\n'

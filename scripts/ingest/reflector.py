@@ -51,7 +51,7 @@ PROVIDERS = {
     "mimo": {
         "base_url": "https://token-plan-sgp.xiaomimimo.com/v1",
         "model": "mimo-v2.5-pro",
-        "max_tokens": 131072,
+        "max_tokens": 16384,
         "api": "openai",
         "key_profile": "xiaomimimo",
     },
@@ -260,10 +260,9 @@ def call_reflect_llm(articles: list[dict], provider: str = "kimi",
             "stream": False,
         }
 
-    # Opener for proxy bypass
+    # ⛔ NEVER use ProxyHandler({}) — Mimo SGP requires system HTTPS_PROXY
+    # See MEMORY.md → "Mimo 硬性约束"
     opener = None
-    if "xiaomimimo" in base_url:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     req = urllib.request.Request(url, method="POST")
     req.add_header("Content-Type", "application/json")

@@ -8,7 +8,7 @@ from typing import Tuple
 
 
 VALID_CATEGORIES = {"ai", "engineering", "business", "science", "culture",
-                    "opinion", "security", "hardware", "other"}
+                    "opinion", "security", "hardware", "tech", "other"}
 VALID_SENTIMENTS = {"positive", "neutral", "negative", "critical"}
 
 
