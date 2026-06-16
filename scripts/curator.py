@@ -146,9 +146,43 @@ def save_digest_state(timestamp_str: str) -> None:
         f.write("\n")
 
 
+def _pub_date_from_filepath(filepath: str) -> Optional[date]:
+    """Extract publication date from RSS filename like '2026-06-01-article-slug.md'."""
+    basename = Path(filepath).name
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})-", basename)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    return None
+
+
+def _recency_weight(pub_date: Optional[date], half_life_days: int = 180) -> float:
+    """Exponential decay: 1.0 today, 0.5 at half_life, ~0 at 2+ years.
+
+    Prevents old articles (e.g. 2016 Dan Luu posts ingested recently)
+    from dominating the coarse filter over genuinely new content.
+    """
+    if pub_date is None:
+        return 1.0
+    days_ago = (date.today() - pub_date).days
+    if days_ago <= 0:
+        return 1.0
+    return 0.5 ** (days_ago / half_life_days)
+
+
+def _effective_score(article: dict) -> float:
+    """Composite score: base quality × recency decay."""
+    base = article.get("overall_score") or article.get("quality_score", 0)
+    pub_date = article.get("_pub_date")
+    return base * _recency_weight(pub_date)
+
+
 def _row_to_article(row) -> dict:
     """Convert a DB row to an article dict with all fields including 5-dim scores."""
     title = row["title_en"] or row["title_zh"] or "Untitled"
+    pub_date = _pub_date_from_filepath(row["filepath"])
     return {
         "title": title,
         "title_zh": row["title_zh"],
@@ -167,7 +201,8 @@ def _row_to_article(row) -> dict:
         "related_topics": _parse_json_field(row["related_topics"]),
         "people": _parse_json_field(row["people"]),
         "orgs": _parse_json_field(row["orgs"]),
-        "pub_date": row["completed_at"][:10] if row["completed_at"] else str(date.today()),
+        "pub_date": pub_date.isoformat() if pub_date else str(date.today()),
+        "_pub_date": pub_date,
         "filepath": row["filepath"],
     }
 
@@ -228,6 +263,9 @@ def get_curated_articles_since(
     candidates = [_row_to_article(row) for row in rows]
     queue.close()
 
+    # Sort by effective score (quality × recency decay)
+    candidates.sort(key=_effective_score, reverse=True)
+
     # Dedup by topic similarity
     selected = []
     for art in candidates:
@@ -282,6 +320,9 @@ def get_curated_articles(
 
     candidates = [_row_to_article(row) for row in rows]
     queue.close()
+
+    # Sort by effective score (quality × recency decay)
+    candidates.sort(key=_effective_score, reverse=True)
 
     # Dedup by topic similarity
     selected = []
