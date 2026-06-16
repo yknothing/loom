@@ -42,7 +42,7 @@ STATE_FILE = data_dir() / "reflector-state.json"
 
 def _read_api_key(provider: str = "xiaomimimo") -> str:
     """Resolve API key via providers module (single source of truth)."""
-    from .providers import resolve_api_key
+    from ingest.providers import resolve_api_key
     return resolve_api_key(provider)
 
 
@@ -599,13 +599,13 @@ def detect_duplicate_candidates(wiki_dir: Path, threshold: float = 0.8) -> list[
     Each candidate: {id, page_a, page_b, similarity, reason}
     Also enqueues each pair into review_queue as "duplicate_concepts" type.
     """
-    from .concept_merger import (
+    from ingest.concept_merger import (
         _title_similarity,
         _tag_jaccard,
         _combined_similarity,
         _parse_frontmatter_with_lists,
     )
-    from . import review_queue
+    from ingest import review_queue
 
     ideas_dir = wiki_dir / "ideas"
     if not ideas_dir.exists():
