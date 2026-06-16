@@ -43,12 +43,24 @@ conn.close()
 
 probe_mimo() {
     python3 -c "
-import urllib.request, os, time
+import urllib.request, os, time, json
 
-# Mimo MUST use system proxy (HTTPS_PROXY env) — NEVER ProxyHandler({})
+# Read API key to verify auth validity, not just connectivity
+key = ''
+try:
+    import pathlib
+    auth_path = pathlib.Path.home() / '.openclaw/agents/leader/agent/auth-profiles.json'
+    with open(auth_path) as f:
+        auth = json.load(f)
+    key = auth.get('profiles', {}).get('xiaomimimo:default', {}).get('key', '')
+except Exception:
+    pass
+
 url = 'https://token-plan-sgp.xiaomimimo.com/v1/models'
 req = urllib.request.Request(url)
 req.add_header('Content-Type', 'application/json')
+if key:
+    req.add_header('Authorization', f'Bearer {key}')
 t0 = time.time()
 try:
     resp = urllib.request.urlopen(req, timeout=15)
@@ -57,7 +69,7 @@ try:
 except urllib.error.HTTPError as e:
     elapsed = (time.time() - t0) * 1000
     if e.code in (403, 429):
-        print(f'OK {e.code} {elapsed:.0f}ms (auth/ratelimit = server reachable)')
+        print(f'OK {e.code} {elapsed:.0f}ms (rate-limited/forbidden = server reachable)')
     elif e.code == 401:
         print(f'FAIL HTTP 401 (invalid API key — check Mimo token)')
     else:
