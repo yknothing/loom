@@ -24,7 +24,13 @@ MAX_BATCH=200
 DELAY=5
 MAX_RETRIES=5
 
-provider=""
+# Resolve default provider from config/loom.yml (strategy pattern — not hardcoded)
+DEFAULT_PROV=$(python3 -c "
+import yaml
+p = '$LOOM_ROOT/config/loom.yml'
+d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
+print(d.get('providers', {}).get('default', 'mimo'))
+" 2>/dev/null || echo "mimo")
 consecutive_failures=0
 MAX_CONSECUTIVE=3
 
@@ -84,7 +90,7 @@ while true; do
     
     if echo "$result" | grep -q "^OK"; then
         echo "  → Using Mimo" | tee -a "$LOG"
-        run_batch "mimo"
+        run_batch "$DEFAULT_PROV"
         consecutive_failures=0
         continue
     fi

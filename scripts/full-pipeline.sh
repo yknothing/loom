@@ -261,8 +261,14 @@ conn.close()
 ")
 
 if [ "$DONE_COUNT" -ge 5 ]; then
-    # Use Mimo for reflector (Kimi billing limit reached as of 2026-06-15)
-    REFLECT_OUTPUT=$(python3 "$SCRIPT_DIR/ingest/reflector.py" --articles 30 --provider mimo 2>&1) && REFLECT_RC=$? || REFLECT_RC=$?
+    # Read provider from config (strategy pattern)
+    DEFAULT_PROV=$(python3 -c "
+import yaml
+p = '$LOOM_ROOT/config/loom.yml'
+d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
+print(d.get('providers', {}).get('default', 'mimo'))
+" 2>/dev/null || echo "mimo")
+    REFLECT_OUTPUT=$(python3 "$SCRIPT_DIR/ingest/reflector.py" --articles 30 --provider "$DEFAULT_PROV" 2>&1) && REFLECT_RC=$? || REFLECT_RC=$?
     echo "$REFLECT_OUTPUT" | tee -a "$PIPELINE_LOG"
 
     if [ $REFLECT_RC -ne 0 ]; then

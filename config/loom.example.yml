@@ -14,5 +14,43 @@ db_path: /path/to/TechLoom/data/task-queue.db
 # Logs
 log_dir: /path/to/TechLoom/logs
 
+# ── Provider configuration (strategy pattern) ──
+# The pipeline reads provider config from here, not hardcoded.
+# Each pipeline step uses providers.default unless overridden.
+providers:
+  default: mimo
+  mimo:
+    model: mimo-v2.5-pro
+    max_tokens: 16384
+    rpm: 15
+  kimi:
+    model: kimi-for-coding
+    max_tokens: 32768
+    rpm: 15
+  deepseek:
+    model: deepseek-chat
+    max_tokens: 8192
+    rpm: 10
+
+# ── Pipeline settings ──
+pipeline:
+  # Timezone for scheduling (IANA format)
+  timezone: Asia/Singapore
+  # Digest settings
+  digest:
+    top_n: 10
+    min_quality: 0.4
+    lookback_days: 7
+  # Ingest settings
+  ingest:
+    workers: 1
+    max_batch: 200
+    max_retries: 5
+  # Reflector settings
+  reflector:
+    articles: 30
+    min_cluster_size: 2
+    min_tag_overlap: 2
+
 # Optional: Obsidian vault sync
 # obsidian_vault: /Volumes/t7_shield/ObsidianVault/llmwiki
