@@ -36,6 +36,13 @@ ARTICLE_PROMPT_TEMPLATE = (
     '  ],\n'
     '  "sentiment": "从以下选择: positive, neutral, negative, critical",\n'
     '  "quality_score": 0.8,\n'
+    '  "source_quality": {{\n'
+    '    "information_density": 0.0,\n'
+    '    "analytical_depth": 0.0,\n'
+    '    "uniqueness": 0.0,\n'
+    '    "novelty": 0.0,\n'
+    '    "timeliness": 0.0\n'
+    '  }},\n'
     '  "related_topics": ["相关主题1", "相关主题2"]\n'
     '}}\n\n'
     "## 重要规则\n"
@@ -46,6 +53,7 @@ ARTICLE_PROMPT_TEMPLATE = (
     "5. **quality_score**: 0-1 评分。0.3以下=水文/广告,0.5=一般信息,0.7=有价值的分析,0.9+=必读精品。\n"
     "6. **sentiment**: 作者对主题的态度。critical 表示批判性分析。\n"
     "7. 不要输出 JSON 之外的内容。不要 ```json 标记。"
+    "8. **source_quality**: 五维度质量评估,每项0-1分。information_density=信息密度, analytical_depth=分析深度, uniqueness=独特性(别处能否找到), novelty=新颖性, timeliness=时效性。"
 )
 
 # ────────────────────────────────────────────
