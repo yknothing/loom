@@ -266,6 +266,15 @@ class TaskQueue:
             WHERE id = ?
         """, (model, input_tokens, output_tokens, stage, content_hash, task_id))
 
+        # Extract source_quality dimensions from LLM response
+        # Two-stage: source_quality lives in Stage 1 analysis
+        # Single-shot / long_form: source_quality is in the top-level result
+        if stage == "two_stage":
+            stage1 = result.get("_stage1_analysis", {})
+            source_quality = stage1.get("source_quality", {})
+        else:
+            source_quality = result.get("source_quality", {})
+
         self._conn.execute("""
             INSERT INTO ingest_results (
                 task_id, raw_filepath,
@@ -273,8 +282,9 @@ class TaskQueue:
                 tags, people, orgs, key_insights,
                 sentiment, quality_score, related_topics,
                 raw_llm_response,
-                merge_action, segment_count, segments_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                merge_action, segment_count, segments_json,
+                info_density, analytical_depth, uniqueness, novelty, timeliness
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             task_id, result.get("_filepath", ""),
             result.get("title_zh"), result.get("title_en"),
@@ -290,6 +300,11 @@ class TaskQueue:
             merge_action,
             segment_count,
             segments_json,
+            source_quality.get("information_density", 0),
+            source_quality.get("analytical_depth", 0),
+            source_quality.get("uniqueness", 0),
+            source_quality.get("novelty", 0),
+            source_quality.get("timeliness", 0),
         ))
         self._conn.commit()
 
