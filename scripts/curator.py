@@ -227,10 +227,18 @@ def get_curated_articles(
     top_n: int = 10,
     dedup_threshold: float = 0.75,
 ) -> list[dict]:
-    """Fetch and rank articles by insight density."""
+    """Fetch and rank articles by insight density.
+
+    Uses completed_at (ingest completion time) as the primary date filter,
+    consistent with get_curated_articles_since().
+    """
 
     queue = TaskQueue(str(DB_PATH))
     conn = queue._conn
+
+    today = date.today()
+    cutoff = today - timedelta(days=days)
+    cutoff_str = cutoff.strftime("%Y-%m-%d")
 
     rows = conn.execute("""
         SELECT
@@ -251,25 +259,15 @@ def get_curated_articles(
         JOIN ingest_results r ON r.task_id = t.id
         WHERE t.status = 'done'
           AND r.quality_score >= ?
+          AND t.completed_at >= ?
         ORDER BY t.completed_at DESC
-    """, (min_quality,))
+        LIMIT 500
+    """, (min_quality, cutoff_str))
 
     today = date.today()
-    cutoff = today - timedelta(days=days)
     candidates = []
 
     for row in rows:
-        pub_date = parse_date_from_filepath(row["filepath"])
-        effective_date = pub_date or (
-            datetime.strptime(row["completed_at"][:10], "%Y-%m-%d").date()
-            if row["completed_at"] else today
-        )
-
-        if pub_date and pub_date < cutoff:
-            continue
-        if not pub_date and effective_date < (today - timedelta(days=max(days, 14))):
-            continue
-
         title = row["title_en"] or row["title_zh"] or "Untitled"
 
         article = {
@@ -284,7 +282,7 @@ def get_curated_articles(
             "related_topics": _parse_json_field(row["related_topics"]),
             "people": _parse_json_field(row["people"]),
             "orgs": _parse_json_field(row["orgs"]),
-            "pub_date": str(pub_date) if pub_date else str(effective_date),
+            "pub_date": row["completed_at"][:10] if row["completed_at"] else str(today),
             "filepath": row["filepath"],
         }
 
@@ -317,6 +315,22 @@ def get_curated_articles(
     return selected
 
 
+def _resolve_source(filepath: str) -> str:
+    """Extract source/author from raw file frontmatter."""
+    try:
+        with open(filepath, encoding="utf-8") as f:
+            content = f.read(2048)
+        if content.startswith("---"):
+            end = content.find("---", 3)
+            if end != -1:
+                for line in content[3:end].strip().splitlines():
+                    if line.startswith("source:"):
+                        return line.split(":", 1)[1].strip().strip('"\'')
+    except Exception:
+        pass
+    return ""
+
+
 def _format_digest(articles: list[dict], subtitle: str) -> str:
     """Format a list of articles into a human-readable digest string."""
     if not articles:
@@ -328,7 +342,9 @@ def _format_digest(articles: list[dict], subtitle: str) -> str:
     lines.append("")
 
     for i, art in enumerate(articles, 1):
-        lines.append(f"**{i}. {art['title']}**")
+        source = _resolve_source(art.get("filepath", ""))
+        source_attr = f" — 来源: {source}" if source else ""
+        lines.append(f"**{i}. {art['title']}**{source_attr}")
         if art.get("title_zh") and art["title_zh"] != art["title"]:
             lines.append(f"   _{art['title_zh']}_")
 

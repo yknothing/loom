@@ -19,6 +19,7 @@ Usage:
 
 import argparse
 import json
+import random
 import re
 import sqlite3
 import sys
@@ -275,40 +276,70 @@ def call_reflect_llm(articles: list[dict], provider: str = "kimi",
     data = json.dumps(payload).encode("utf-8")
     _urlopen = opener.open if opener else urllib.request.urlopen
 
-    try:
-        with _urlopen(req, data, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            result_json = json.loads(raw)
+    max_retries = 3
+    last_error = None
 
-        if api_format == "anthropic":
-            content = "\n".join(
-                b["text"] for b in result_json.get("content", [])
-                if b.get("type") == "text"
-            )
-        else:
-            content = result_json.get("choices", [{}])[0].get("message", {}).get("content", "")
-
-        # Clean markdown fences
-        content = re.sub(r"^```(?:json)?\s*\n?", "", content)
-        content = re.sub(r"\n?```\s*$", "", content)
-        content = content.strip()
-
-        parsed = None
+    for attempt in range(max_retries + 1):
         try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            json_match = re.search(r'\{[\s\S]*\}', content)
-            if json_match:
-                try:
-                    parsed = json.loads(json_match.group())
-                except json.JSONDecodeError:
-                    pass
+            with _urlopen(req, data, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                result_json = json.loads(raw)
 
-        return parsed
+            if api_format == "anthropic":
+                content = "\n".join(
+                    b["text"] for b in result_json.get("content", [])
+                    if b.get("type") == "text"
+                )
+            else:
+                content = result_json.get("choices", [{}])[0].get("message", {}).get("content", "")
 
-    except Exception as e:
-        print(f"  ⚠️ Reflect LLM call failed: {e}")
-        return None
+            # Clean markdown fences
+            content = re.sub(r"^```(?:json)?\s*\n?", "", content)
+            content = re.sub(r"\n?```\s*$", "", content)
+            content = content.strip()
+
+            parsed = None
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                json_match = re.search(r'\{[\s\S]*\}', content)
+                if json_match:
+                    try:
+                        parsed = json.loads(json_match.group())
+                    except json.JSONDecodeError:
+                        pass
+
+            return parsed
+
+        except urllib.error.HTTPError as e:
+            last_error = f"HTTP {e.code}"
+            if e.code == 429 and attempt < max_retries:
+                wait = min(30 * (attempt + 1), 120) * (0.5 + random.random())
+                print(f"  ⚠️ Reflect 429 → retry in {wait:.0f}s ({attempt+2}/{max_retries+1})")
+                time.sleep(wait)
+                continue
+            elif e.code >= 500 and attempt < max_retries:
+                wait = min(10 * (attempt + 1), 60) * (0.5 + random.random())
+                print(f"  ⚠️ Reflect {e.code} → retry in {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            break
+
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            last_error = f"{type(e).__name__}: {e}"
+            if attempt < max_retries:
+                wait = min(10 * (2 ** attempt), 60) * (0.5 + random.random())
+                print(f"  ⚠️ Reflect network → retry in {wait:.0f}s ({attempt+2}/{max_retries+1})")
+                time.sleep(wait)
+                continue
+            break
+
+        except Exception as e:
+            last_error = str(e)
+            break
+
+    print(f"  ⚠️ Reflect LLM call failed after {max_retries+1} attempts: {last_error}")
+    return None
 
 
 def write_synthesis_article(synthesis: dict, cluster_tags: list[str],

@@ -56,8 +56,10 @@ try:
     print(f'OK {resp.status} {elapsed:.0f}ms')
 except urllib.error.HTTPError as e:
     elapsed = (time.time() - t0) * 1000
-    if e.code in (401, 403, 429):
+    if e.code in (403, 429):
         print(f'OK {e.code} {elapsed:.0f}ms (auth/ratelimit = server reachable)')
+    elif e.code == 401:
+        print(f'FAIL HTTP 401 (invalid API key — check Mimo token)')
     else:
         print(f'FAIL HTTP {e.code}')
 except Exception as e:
