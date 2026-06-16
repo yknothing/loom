@@ -14,6 +14,7 @@
 set -uo pipefail
 
 export SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+export LOOM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # ── Load paths from config/loom.yml ──────────────────────────
 _cfg() {
