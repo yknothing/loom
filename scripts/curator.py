@@ -2,23 +2,27 @@
 """
 curator.py — Smart digest curator for Cognitive Flywheel
 
-Ranks articles by insight density (not just quality_score):
-  1. key_insights count boosts the score (more insights = richer article)
-  2. Category bonus: engineering/science/ai/hardware > opinion/news
-  3. Penalty for very short summaries (likely shallow extraction)
-  4. Dedup by topic similarity (tags + title), not just title
+Three-stage curation pipeline:
+  1. SQL coarse filter: ORDER BY COALESCE(overall_score, quality_score) DESC LIMIT 50
+  2. Topic dedup: remove near-duplicate articles by tag/title similarity
+  3. LLM curation: select Top N from candidates with diversity + quality reasoning
 
 Usage:
     python scripts/curator.py                      # This week's Top 10
     python scripts/curator.py --top 5              # Top 5
     python scripts/curator.py --days 14            # Last 2 weeks
     python scripts/curator.py --days 30 --json     # Monthly JSON export
+    python scripts/curator.py --no-llm             # Skip LLM curation (coarse filter only)
 """
 
 import argparse
 import json
+import random
 import re
 import sys
+import time
+import urllib.request
+import urllib.error
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -77,11 +81,14 @@ def topic_similarity(a: dict, b: dict) -> float:
 def insight_density(article: dict) -> float:
     """Score an article by insight richness.
 
-    Base = quality_score.
-    + key_insights count × 0.05 (capped at +0.3)
-    + 0.1 if category is insight-rich (engineering/science/ai/hardware)
-    - 0.1 if category is newsy (opinion/other)
-    - 0.15 if summary is trivially short (< 20 chars)
+    ⚠️ DEPRECATED (2026-06-16): Replaced by SQL-based
+    COALESCE(overall_score, quality_score) ordering in get_curated_articles().
+    The new five-dimensional quality scores (info_density, analytical_depth,
+    uniqueness, novelty, timeliness) provide better signal than this
+    hand-tuned heuristic.
+
+    Kept for backward compatibility with existing tests that import this
+    function. Will be removed in a future release once all callers migrate.
     """
     score = article.get("quality_score", 0)
 
@@ -139,68 +146,87 @@ def save_digest_state(timestamp_str: str) -> None:
         f.write("\n")
 
 
+def _row_to_article(row) -> dict:
+    """Convert a DB row to an article dict with all fields including 5-dim scores."""
+    title = row["title_en"] or row["title_zh"] or "Untitled"
+    return {
+        "title": title,
+        "title_zh": row["title_zh"],
+        "summary": row["summary_zh"],
+        "category": row["category"],
+        "tags": _parse_json_field(row["tags"]),
+        "key_insights": _parse_json_field(row["key_insights"]),
+        "sentiment": row["sentiment"],
+        "quality_score": row["quality_score"],
+        "overall_score": row["overall_score"],
+        "info_density": row["info_density"],
+        "analytical_depth": row["analytical_depth"],
+        "uniqueness": row["uniqueness"],
+        "novelty": row["novelty"],
+        "timeliness": row["timeliness"],
+        "related_topics": _parse_json_field(row["related_topics"]),
+        "people": _parse_json_field(row["people"]),
+        "orgs": _parse_json_field(row["orgs"]),
+        "pub_date": row["completed_at"][:10] if row["completed_at"] else str(date.today()),
+        "filepath": row["filepath"],
+    }
+
+
+# Shared SQL column list for both query functions.
+# Includes the five-dimensional quality scores (T1 migration columns).
+_COARSE_FILTER_COLUMNS = """
+    t.filepath,
+    t.completed_at,
+    r.title_en,
+    r.title_zh,
+    r.summary_zh,
+    r.category,
+    r.tags,
+    r.key_insights,
+    r.sentiment,
+    r.quality_score,
+    r.overall_score,
+    r.info_density,
+    r.analytical_depth,
+    r.uniqueness,
+    r.novelty,
+    r.timeliness,
+    r.related_topics,
+    r.people,
+    r.orgs
+"""
+
+
 def get_curated_articles_since(
     since_ts: str,
     min_quality: float = 0.4,
     top_n: int = 10,
     dedup_threshold: float = 0.75,
 ) -> list[dict]:
-    """Fetch and rank articles completed after a given timestamp."""
+    """Fetch and rank articles completed after a given timestamp.
+
+    Uses COALESCE(overall_score, quality_score) for ranking — new articles
+    with five-dimensional scores get priority, old articles fall back to
+    the legacy quality_score. Returns up to 50 candidates for downstream
+    LLM curation; top_n controls the dedup output limit.
+    """
 
     queue = TaskQueue(str(DB_PATH))
     conn = queue._conn
 
-    rows = conn.execute("""
-        SELECT
-            t.filepath,
-            t.completed_at,
-            r.title_en,
-            r.title_zh,
-            r.summary_zh,
-            r.category,
-            r.tags,
-            r.key_insights,
-            r.sentiment,
-            r.quality_score,
-            r.related_topics,
-            r.people,
-            r.orgs
+    rows = conn.execute(f"""
+        SELECT {_COARSE_FILTER_COLUMNS}
         FROM ingest_tasks t
         JOIN ingest_results r ON r.task_id = t.id
         WHERE t.status = 'done'
           AND r.quality_score >= ?
           AND t.completed_at > ?
-        ORDER BY t.completed_at DESC
+        ORDER BY COALESCE(r.overall_score, r.quality_score) DESC
+        LIMIT 50
     """, (min_quality, since_ts))
 
-    candidates = []
-
-    for row in rows:
-        title = row["title_en"] or row["title_zh"] or "Untitled"
-
-        article = {
-            "title": title,
-            "title_zh": row["title_zh"],
-            "summary": row["summary_zh"],
-            "category": row["category"],
-            "tags": _parse_json_field(row["tags"]),
-            "key_insights": _parse_json_field(row["key_insights"]),
-            "sentiment": row["sentiment"],
-            "quality_score": row["quality_score"],
-            "related_topics": _parse_json_field(row["related_topics"]),
-            "people": _parse_json_field(row["people"]),
-            "orgs": _parse_json_field(row["orgs"]),
-            "pub_date": row["completed_at"][:10] if row["completed_at"] else str(date.today()),
-            "filepath": row["filepath"],
-        }
-        candidates.append(article)
-
+    candidates = [_row_to_article(row) for row in rows]
     queue.close()
-
-    # Score by insight density
-    for art in candidates:
-        art["_density"] = insight_density(art)
-    candidates.sort(key=lambda a: a["_density"], reverse=True)
 
     # Dedup by topic similarity
     selected = []
@@ -214,9 +240,6 @@ def get_curated_articles_since(
             selected.append(art)
         if len(selected) >= top_n:
             break
-
-    for art in selected:
-        art.pop("_density", None)
 
     return selected
 
@@ -227,10 +250,16 @@ def get_curated_articles(
     top_n: int = 10,
     dedup_threshold: float = 0.75,
 ) -> list[dict]:
-    """Fetch and rank articles by insight density.
+    """Fetch and rank articles by multi-dimensional quality score.
 
-    Uses completed_at (ingest completion time) as the primary date filter,
-    consistent with get_curated_articles_since().
+    Uses COALESCE(overall_score, quality_score) for ranking — new articles
+    with five-dimensional scores get priority, old articles fall back to
+    the legacy quality_score. Returns up to 50 candidates from SQL;
+    top_n controls the dedup output limit.
+
+    Callers that need the full candidate pool for LLM curation should pass
+    top_n=50; callers that want a final list directly should pass the
+    desired output size.
     """
 
     queue = TaskQueue(str(DB_PATH))
@@ -240,61 +269,19 @@ def get_curated_articles(
     cutoff = today - timedelta(days=days)
     cutoff_str = cutoff.strftime("%Y-%m-%d")
 
-    rows = conn.execute("""
-        SELECT
-            t.filepath,
-            t.completed_at,
-            r.title_en,
-            r.title_zh,
-            r.summary_zh,
-            r.category,
-            r.tags,
-            r.key_insights,
-            r.sentiment,
-            r.quality_score,
-            r.related_topics,
-            r.people,
-            r.orgs
+    rows = conn.execute(f"""
+        SELECT {_COARSE_FILTER_COLUMNS}
         FROM ingest_tasks t
         JOIN ingest_results r ON r.task_id = t.id
         WHERE t.status = 'done'
           AND r.quality_score >= ?
           AND t.completed_at >= ?
-        ORDER BY t.completed_at DESC
-        LIMIT 500
+        ORDER BY COALESCE(r.overall_score, r.quality_score) DESC
+        LIMIT 50
     """, (min_quality, cutoff_str))
 
-    today = date.today()
-    candidates = []
-
-    for row in rows:
-        title = row["title_en"] or row["title_zh"] or "Untitled"
-
-        article = {
-            "title": title,
-            "title_zh": row["title_zh"],
-            "summary": row["summary_zh"],
-            "category": row["category"],
-            "tags": _parse_json_field(row["tags"]),
-            "key_insights": _parse_json_field(row["key_insights"]),
-            "sentiment": row["sentiment"],
-            "quality_score": row["quality_score"],
-            "related_topics": _parse_json_field(row["related_topics"]),
-            "people": _parse_json_field(row["people"]),
-            "orgs": _parse_json_field(row["orgs"]),
-            "pub_date": row["completed_at"][:10] if row["completed_at"] else str(today),
-            "filepath": row["filepath"],
-        }
-
-        candidates.append(article)
-
+    candidates = [_row_to_article(row) for row in rows]
     queue.close()
-
-    # Score by insight density
-    for art in candidates:
-        art["_density"] = insight_density(art)
-
-    candidates.sort(key=lambda a: a["_density"], reverse=True)
 
     # Dedup by topic similarity
     selected = []
@@ -308,9 +295,6 @@ def get_curated_articles(
             selected.append(art)
         if len(selected) >= top_n:
             break
-
-    for art in selected:
-        art.pop("_density", None)
 
     return selected
 
@@ -338,7 +322,7 @@ def _format_digest(articles: list[dict], subtitle: str) -> str:
 
     today_str = date.today().isoformat()
     lines = [f"🧠 **Cognitive Flywheel 洞见精选** ({today_str})", ""]
-    lines.append(f"_{subtitle} | Top {len(articles)} | 按洞见密度排序_")
+    lines.append(f"_{subtitle} | Top {len(articles)} | 按综合质量排序_")
     lines.append("")
 
     for i, art in enumerate(articles, 1):
@@ -358,6 +342,11 @@ def _format_digest(articles: list[dict], subtitle: str) -> str:
                 summary = summary[:400] + "…"
             lines.append(f"   📝 {summary}")
 
+        # LLM curation reason (if available from llm_curate step)
+        reason = art.get("_curation_reason", "")
+        if reason:
+            lines.append(f"   🎯 入选理由: {reason}")
+
         meta = [
             f"分类: {art.get('category', '?')}",
             f"日期: {art.get('pub_date', '?')}",
@@ -370,72 +359,413 @@ def _format_digest(articles: list[dict], subtitle: str) -> str:
     return "\n".join(lines)
 
 
-def generate_digest(days: int = 7, top_n: int = 10) -> str:
-    """Generate a human-readable insight digest."""
-    articles = get_curated_articles(days=days, top_n=top_n)
+# ── LLM Curation ──────────────────────────────────────────────
 
-    if not articles:
+_CURATION_SYSTEM_PROMPT = """You are a discerning editor curating a daily reading list for a technical audience.
+
+Your task: select the most valuable articles from a candidate pool.
+
+Selection criteria (in order of importance):
+1. Insight depth — does the article provide genuine analytical value beyond surface-level reporting?
+2. Topic diversity — avoid selecting multiple articles on the same narrow topic
+3. Source diversity — avoid selecting too many articles from the same source
+
+For each selected article, provide a concise reason in Chinese explaining why it was chosen.
+
+Output strictly as JSON, no markdown fences, no extra text."""
+
+
+def _build_curation_prompt(candidates: list[dict], top_n: int) -> str:
+    """Build a structured prompt for LLM curation with 5-dim scores."""
+    lines = [
+        f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的 {top_n} 篇。",
+        "考虑因素：洞察深度、主题多样性、来源多样性。",
+        "返回排序列表，每篇附入选理由。",
+        "",
+        "--- 候选文章 ---",
+        "",
+    ]
+
+    for i, art in enumerate(candidates, 1):
+        title = art.get("title", "Untitled")
+        summary = (art.get("summary") or "")[:200]
+        category = art.get("category", "")
+        tags = ", ".join(art.get("tags", [])[:5])
+
+        # Five-dimensional quality scores
+        score_parts = []
+        for dim, label in [
+            ("info_density", "信息密度"),
+            ("analytical_depth", "分析深度"),
+            ("uniqueness", "独特性"),
+            ("novelty", "新颖性"),
+            ("timeliness", "时效性"),
+        ]:
+            val = art.get(dim)
+            if val is not None:
+                score_parts.append(f"{label}={val:.2f}")
+        scores_str = ", ".join(score_parts) if score_parts else "N/A"
+
+        lines.append(f"[{i}] 标题: {title}")
+        lines.append(f"    摘要: {summary}")
+        lines.append(f"    分类: {category} | 标签: {tags}")
+        lines.append(f"    质量分: {scores_str}")
+        lines.append("")
+
+    lines.append("---")
+    lines.append("")
+    lines.append("请返回 JSON 格式：")
+    lines.append(
+        '{"selections": [{"rank": 1, "title": "...", "reason": "入选理由"}, ...]}'
+    )
+    lines.append("")
+    lines.append("只返回 JSON，不要有其他内容。")
+
+    return "\n".join(lines)
+
+
+def _parse_llm_curation(content: str) -> Optional[list[dict]]:
+    """Parse LLM curation response into selections list."""
+    # Clean markdown fences
+    content = re.sub(r"^```(?:json)?\s*\n?", "", content)
+    content = re.sub(r"\n?```\s*$", "", content)
+    content = content.strip()
+
+    parsed = None
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        json_match = re.search(r"\{[\s\S]*\}", content)
+        if json_match:
+            try:
+                parsed = json.loads(json_match.group())
+            except json.JSONDecodeError:
+                pass
+
+    if parsed and isinstance(parsed, dict):
+        return parsed.get("selections", [])
+
+    return None
+
+
+def llm_curate(
+    candidates: list[dict],
+    top_n: int = 10,
+    provider: str = "mimo",
+    timeout: int = 120,
+) -> Optional[list[dict]]:
+    """Use LLM to curate the final reading list from coarse-filtered candidates.
+
+    Args:
+        candidates: Coarse-filtered articles (max 50) from get_curated_articles().
+        top_n: Number of articles to select.
+        provider: LLM provider name (default: "mimo").
+        timeout: LLM call timeout in seconds.
+
+    Returns:
+        List of article dicts with _curation_rank and _curation_reason added,
+        or None if LLM curation fails (caller should fall back to coarse
+        candidates).
+    """
+    if not candidates:
+        return []
+
+    if len(candidates) <= top_n:
+        # No need for LLM curation if we have fewer candidates than top_n
+        for i, art in enumerate(candidates, 1):
+            art["_curation_rank"] = i
+            art["_curation_reason"] = "自动入选（候选不足）"
+        return candidates[:top_n]
+
+    # Resolve provider config via strategy pattern (not hardcoded)
+    from ingest.providers import get_provider, resolve_api_key
+
+    prov = get_provider(provider)
+    api_key = resolve_api_key(prov.get("key_profile", provider))
+    base_url = prov["base_url"]
+    model = prov["model"]
+    max_tokens = prov["max_tokens"]
+    api_format = prov["api"]
+    auth_header = prov["auth_header"]
+
+    user_prompt = _build_curation_prompt(candidates, top_n)
+
+    if api_format == "anthropic":
+        url = f"{base_url}/v1/messages"
+        payload = {
+            "model": model,
+            "system": _CURATION_SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": user_prompt}],
+            "max_tokens": max_tokens,
+        }
+    else:
+        url = f"{base_url}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": _CURATION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.3,
+            "stream": False,
+        }
+
+    # ⛔ NEVER use ProxyHandler({}) — Mimo SGP requires system HTTPS_PROXY
+    req = urllib.request.Request(url, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if api_format == "anthropic":
+        req.add_header(auth_header, api_key)
+        req.add_header("anthropic-version", "2023-06-01")
+    else:
+        req.add_header("Authorization", f"Bearer {api_key}")
+
+    data = json.dumps(payload).encode("utf-8")
+
+    max_retries = 3
+    last_error = None
+
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, data, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                result_json = json.loads(raw)
+
+            if api_format == "anthropic":
+                content = "\n".join(
+                    b["text"]
+                    for b in result_json.get("content", [])
+                    if b.get("type") == "text"
+                )
+            else:
+                content = (
+                    result_json.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                )
+
+            selections = _parse_llm_curation(content)
+            if not selections:
+                print(
+                    "  ⚠️ LLM curation returned no valid selections, "
+                    "falling back to coarse filter"
+                )
+                return None
+
+            # Map selections back to candidate articles by title
+            result = []
+            seen_titles = set()
+            for sel in selections:
+                rank = sel.get("rank", len(result) + 1)
+                sel_title = sel.get("title", "")
+                reason = sel.get("reason", "")
+
+                # Find matching candidate (case-insensitive substring match)
+                matched = None
+                for art in candidates:
+                    art_title = art.get("title", "")
+                    if art_title and art_title not in seen_titles:
+                        if (
+                            sel_title.lower() in art_title.lower()
+                            or art_title.lower() in sel_title.lower()
+                        ):
+                            matched = art
+                            seen_titles.add(art_title)
+                            break
+
+                if matched:
+                    matched["_curation_rank"] = rank
+                    matched["_curation_reason"] = reason
+                    result.append(matched)
+
+            if result:
+                return result
+            else:
+                print(
+                    "  ⚠️ LLM curation could not match any selections, "
+                    "falling back to coarse filter"
+                )
+                return None
+
+        except urllib.error.HTTPError as e:
+            last_error = f"HTTP {e.code}"
+            if e.code == 429 and attempt < max_retries:
+                wait = min(30 * (attempt + 1), 120) * (0.5 + random.random())
+                print(
+                    f"  ⚠️ Curation 429 → retry in {wait:.0f}s "
+                    f"({attempt + 2}/{max_retries + 1})"
+                )
+                time.sleep(wait)
+                continue
+            elif e.code >= 500 and attempt < max_retries:
+                wait = min(10 * (attempt + 1), 60) * (0.5 + random.random())
+                print(f"  ⚠️ Curation {e.code} → retry in {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            break
+
+        except (
+            urllib.error.URLError,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+        ) as e:
+            last_error = f"{type(e).__name__}: {e}"
+            if attempt < max_retries:
+                wait = min(10 * (2**attempt), 60) * (0.5 + random.random())
+                print(
+                    f"  ⚠️ Curation network → retry in {wait:.0f}s "
+                    f"({attempt + 2}/{max_retries + 1})"
+                )
+                time.sleep(wait)
+                continue
+            break
+
+        except Exception as e:
+            last_error = str(e)
+            break
+
+    print(
+        f"  ⚠️ LLM curation failed after {max_retries + 1} attempts: "
+        f"{last_error}"
+    )
+    return None
+
+
+# ── Digest Generation ──────────────────────────────────────────
+
+
+def generate_digest(
+    days: int = 7, top_n: int = 10, use_llm: bool = True
+) -> str:
+    """Generate a human-readable insight digest.
+
+    Pipeline:
+      1. SQL coarse filter → up to 50 candidates (ordered by overall_score)
+      2. Topic dedup (built into get_curated_articles)
+      3. LLM curation → final Top N (skipped if use_llm=False or candidates ≤ top_n)
+
+    Falls back to coarse-filtered candidates if LLM curation fails.
+    """
+    # Step 1-2: Coarse filter + dedup (returns up to 50 candidates)
+    candidates = get_curated_articles(days=days, top_n=50)
+
+    if not candidates:
         return f"📭 最近 {days} 天暂无高质量洞见文章。"
+
+    # Step 3: LLM curation (only when we have more candidates than needed)
+    if use_llm and len(candidates) > top_n:
+        curated = llm_curate(candidates, top_n=top_n)
+        if curated:
+            articles = curated
+        else:
+            # Fall back to coarse candidates
+            articles = candidates[:top_n]
+    else:
+        articles = candidates[:top_n]
 
     return _format_digest(articles, subtitle=f"最近 {days} 天")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Insight-driven Daily Digest for Cognitive Flywheel"
+        description="Multi-dimensional Quality Digest for Cognitive Flywheel"
     )
-    parser.add_argument("--top", type=int, default=10, help="Number of articles (default: 10)")
-    parser.add_argument("--days", type=int, default=7, help="Look back N days (default: 7)")
-    parser.add_argument("--min-quality", type=float, default=0.4,
-                        help="Minimum quality_score (default: 0.4)")
-    parser.add_argument("--since-last", action="store_true",
-                        help="Query articles since last digest timestamp")
+    parser.add_argument(
+        "--top", type=int, default=10, help="Number of articles (default: 10)"
+    )
+    parser.add_argument(
+        "--days", type=int, default=7, help="Look back N days (default: 7)"
+    )
+    parser.add_argument(
+        "--min-quality",
+        type=float,
+        default=0.4,
+        help="Minimum quality_score (default: 0.4)",
+    )
+    parser.add_argument(
+        "--since-last",
+        action="store_true",
+        help="Query articles since last digest timestamp",
+    )
     parser.add_argument("--json", action="store_true", help="Output as JSON")
+    parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Skip LLM curation step (coarse filter only)",
+    )
     args = parser.parse_args()
+
+    use_llm = not args.no_llm
 
     if args.since_last:
         since_ts = load_digest_state()
         if since_ts is None:
             # No state file → fall back to days=1
             days = 1
-            articles = get_curated_articles(
-                days=days, min_quality=args.min_quality, top_n=args.top
+            candidates = get_curated_articles(
+                days=days, min_quality=args.min_quality, top_n=50
             )
+
+            if use_llm and len(candidates) > args.top:
+                articles = llm_curate(candidates, top_n=args.top)
+                if articles is None:
+                    articles = candidates[: args.top]
+            else:
+                articles = candidates[: args.top]
+
             if args.json:
                 print(json.dumps(articles, ensure_ascii=False, indent=2))
             else:
-                print(generate_digest(days=days, top_n=args.top))
+                print(_format_digest(articles, subtitle=f"最近 {days} 天"))
+
             if articles:
                 save_digest_state(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         else:
+            candidates = get_curated_articles_since(
+                since_ts, min_quality=args.min_quality, top_n=50
+            )
+
+            if use_llm and len(candidates) > args.top:
+                articles = llm_curate(candidates, top_n=args.top)
+                if articles is None:
+                    articles = candidates[: args.top]
+            else:
+                articles = candidates[: args.top]
+
             if args.json:
-                articles = get_curated_articles_since(
-                    since_ts, min_quality=args.min_quality, top_n=args.top
-                )
                 print(json.dumps(articles, ensure_ascii=False, indent=2))
             else:
-                articles = get_curated_articles_since(
-                    since_ts, min_quality=args.min_quality, top_n=args.top
-                )
                 if not articles:
-                    print(f"📭 自上次摘要以来暂无新文章 (since {since_ts})")
+                    print(
+                        f"📭 自上次摘要以来暂无新文章 (since {since_ts})"
+                    )
                 else:
-                    print(_format_digest(articles, subtitle=f"Since {since_ts}"))
+                    print(
+                        _format_digest(articles, subtitle=f"Since {since_ts}")
+                    )
 
-            # Update state with latest completed_at from returned articles
+            # Update state with current time
             if articles:
-                latest_ts = max(a.get("pub_date", "") for a in articles)
-                # Use current time if we can't determine a better one
-                save_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                save_digest_state(save_ts)
+                save_digest_state(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     else:
+        candidates = get_curated_articles(
+            days=args.days, min_quality=args.min_quality, top_n=50
+        )
+
+        if use_llm and len(candidates) > args.top:
+            articles = llm_curate(candidates, top_n=args.top)
+            if articles is None:
+                articles = candidates[: args.top]
+        else:
+            articles = candidates[: args.top]
+
         if args.json:
-            articles = get_curated_articles(
-                days=args.days, min_quality=args.min_quality, top_n=args.top
-            )
             print(json.dumps(articles, ensure_ascii=False, indent=2))
         else:
-            print(generate_digest(days=args.days, top_n=args.top))
+            print(
+                _format_digest(articles, subtitle=f"最近 {args.days} 天")
+            )
 
 
 if __name__ == "__main__":
