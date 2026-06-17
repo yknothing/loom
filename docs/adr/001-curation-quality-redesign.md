@@ -143,3 +143,38 @@
 - 数据分析：quality_score 分布 57% 聚集在 0.8，multi_quality_score 区分度更好
 - 用户反馈："无法单纯地用指标来判断文章的优劣"
 - 用户指示："在 ingest 过程中进行切面级别的打分"
+
+---
+
+## 事后分析 (2026-06-16 21:30)
+
+### 上线后发现的三个问题
+
+1. **API key 解析路径不统一**：`smart_runner.sh` 从 gateway 动态注入的 `auth-profiles.json` 读 key，`curator.py` 的 `llm_curate()` 走 `providers.resolve_api_key()` 只查 env var 和 config → 找不到 → 静默失败 → 回退粗筛。
+2. **静默降级掩盖失败**：`llm_curate()` 返回 `None` 时 `generate_digest()` 回退到粗筛结果，输出看起来"正常"（10 篇文章），但实际是劣化结果。
+3. **冷启动比预期严重**：2495/2496 篇文章 overall_score=NULL，只有 T3 测试的 1 篇有分数。
+
+### 为什么测试未发现
+
+- **环境不对等**：dev shell (gateway exec session, auth-profiles.json 存在) ≠ cron (干净环境, auth-profiles.json 不存在)
+- **测试只验证"不崩溃"**：smoke test 检查"digest 文件存在"，不检查"LLM 精选是否执行"
+- **checklist 未随功能更新**：新增 LLM 精选步骤后，smoke test 没有加对应的语义检查
+
+### 系统性改进 (已实施)
+
+| 层面 | 改进 | 状态 |
+|------|------|------|
+| 设计 | `llm_curate()` fail-fast: API key 不可用 → raise CuratorError | ✅ |
+| 设计 | 降级可见: `_format_digest()` 输出 ⚠️ 降级模式 banner | ✅ |
+| 设计 | 可观测性: 结构化日志 (curation_started/success/failed/degraded) | ✅ |
+| 设计 | 来源多样性指标: Simpson's D, max_source_ratio | ✅ |
+| 测试 | smoke test 加语义检查: 入选理由存在 + 来源多样性 + auth 可用 | ✅ |
+| 流程 | `resolve_api_key()` 统一读 OpenClaw SQLite auth store | ✅ |
+
+### 工程教训
+
+1. **契约优先**：关键函数的依赖（如 API key）必须显式声明 + fail-fast，不能靠隐式假设
+2. **降级必须可见**：任何 fallback 都必须在输出中标注，静默降级 = 欺骗
+3. **测试即规范**：新功能上线前先更新测试定义"什么是正确"，再写代码
+4. **环境对等**：测试必须在类生产环境中跑，不能只在 dev shell 里验证
+5. **可观测性不是事后**：关键决策点（如 LLM 精选）必须从第一天就有日志和指标
