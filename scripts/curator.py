@@ -7,6 +7,11 @@ Three-stage curation pipeline:
   2. Topic dedup: remove near-duplicate articles by tag/title similarity
   3. LLM curation: select Top N from candidates with diversity + quality reasoning
 
+Degradation policy:
+  - If LLM curation is unavailable (no API key), the output MUST include a visible
+    ⚠️ warning banner. Silent fallback is forbidden.
+  - Structured log events are emitted for every curation run (start/success/fail).
+
 Usage:
     python scripts/curator.py                      # This week's Top 10
     python scripts/curator.py --top 5              # Top 5
@@ -42,6 +47,30 @@ NEWSY_CATEGORIES = {"opinion", "other"}
 # Categories that tend to carry lasting insight → push them up
 INSIGHT_CATEGORIES = {"engineering", "science", "ai", "hardware"}
 
+
+# ── Structured Logging ─────────────────────────────────────────
+
+def _log_event(event: str, **kwargs) -> None:
+    """Emit a structured log event for observability.
+
+    Format: [ISO timestamp] [curator] EVENT key=value ...
+    All events go to stderr so they don't pollute digest stdout.
+    """
+    ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    parts = [f"[{ts}]", "[curator]", event]
+    for k, v in kwargs.items():
+        parts.append(f"{k}={v}")
+    print(" ".join(parts), file=sys.stderr)
+
+
+# ── Error Types ────────────────────────────────────────────────
+
+class CuratorError(Exception):
+    """Non-recoverable curator error. Caller should surface to user."""
+    pass
+
+
+# ── Utility Functions ──────────────────────────────────────────
 
 def parse_date_from_filepath(filepath: str) -> Optional[date]:
     """Extract publication date from RSS filename like '2026-06-01-article-slug.md'."""
@@ -356,13 +385,61 @@ def _resolve_source(filepath: str) -> str:
     return ""
 
 
-def _format_digest(articles: list[dict], subtitle: str) -> str:
-    """Format a list of articles into a human-readable digest string."""
+def _source_diversity(articles: list[dict]) -> dict:
+    """Compute source diversity metrics for a list of articles.
+
+    Returns:
+        dict with keys: unique_sources, max_source_ratio, simpson_d
+        simpson_d = 1 - sum(p_i^2), where p_i is the proportion of articles
+        from source i. 0 = all from one source, 1 = perfectly even.
+    """
+    from collections import Counter
+
+    sources = Counter()
+    for art in articles:
+        src = _resolve_source(art.get("filepath", ""))
+        sources[src] += 1
+
+    n = len(articles)
+    if n == 0:
+        return {"unique_sources": 0, "max_source_ratio": 0, "simpson_d": 0}
+
+    max_ratio = max(sources.values()) / n if sources else 0
+    simpson_d = 1 - sum((c / n) ** 2 for c in sources.values())
+
+    return {
+        "unique_sources": len(sources),
+        "max_source_ratio": round(max_ratio, 2),
+        "simpson_d": round(simpson_d, 3),
+    }
+
+
+def _format_digest(articles: list[dict], subtitle: str,
+                   degraded: bool = False, degrade_reason: str = "") -> str:
+    """Format a list of articles into a human-readable digest string.
+
+    Args:
+        articles: Selected articles with optional _curation_rank and _curation_reason.
+        subtitle: Descriptive subtitle (e.g. "最近 7 天").
+        degraded: True if LLM curation was skipped and coarse filter was used.
+        degrade_reason: Human-readable reason for degradation.
+    """
     if not articles:
         return "📭 暂无新文章。"
 
     today_str = date.today().isoformat()
     lines = [f"🧠 **Cognitive Flywheel 洞见精选** ({today_str})", ""]
+
+    # ── Degradation banner (MUST be visible when LLM curation skipped) ──
+    if degraded:
+        lines.append(
+            f"⚠️ **降级模式**: LLM 精选未执行"
+        )
+        if degrade_reason:
+            lines.append(f"   原因: {degrade_reason}")
+        lines.append("   以下为粗筛结果，来源多样性可能不足。")
+        lines.append("")
+
     lines.append(f"_{subtitle} | Top {len(articles)} | 按综合质量排序_")
     lines.append("")
 
@@ -489,12 +566,34 @@ def _parse_llm_curation(content: str) -> Optional[list[dict]]:
     return None
 
 
+def _resolve_curation_api_key(provider: str = "mimo") -> str:
+    """Resolve API key for LLM curation. Raises CuratorError if unavailable.
+
+    Contract: LLM curation REQUIRES a valid API key. If none is available,
+    we fail fast with a clear error rather than silently degrading.
+    """
+    from ingest.providers import get_provider, resolve_api_key
+
+    prov = get_provider(provider)
+    key_profile = prov.get("key_profile", provider)
+
+    try:
+        return resolve_api_key(key_profile)
+    except KeyError as e:
+        raise CuratorError(
+            f"LLM curation unavailable: no API key for provider "
+            f"'{provider}' (key_profile='{key_profile}'). "
+            f"Set env LOOM_API_KEY_{key_profile.upper().replace('-', '_')} "
+            f"or ensure OpenClaw auth store has '{key_profile}:default'."
+        ) from e
+
+
 def llm_curate(
     candidates: list[dict],
     top_n: int = 10,
     provider: str = "mimo",
     timeout: int = 120,
-) -> Optional[list[dict]]:
+) -> list[dict]:
     """Use LLM to curate the final reading list from coarse-filtered candidates.
 
     Args:
@@ -504,30 +603,35 @@ def llm_curate(
         timeout: LLM call timeout in seconds.
 
     Returns:
-        List of article dicts with _curation_rank and _curation_reason added,
-        or None if LLM curation fails (caller should fall back to coarse
-        candidates).
+        List of article dicts with _curation_rank and _curation_reason added.
+
+    Raises:
+        CuratorError: If API key is unavailable (fail-fast, no silent fallback).
     """
     if not candidates:
         return []
 
     if len(candidates) <= top_n:
-        # No need for LLM curation if we have fewer candidates than top_n
+        _log_event("curation_skipped", reason="too_few_candidates",
+                   candidates=len(candidates), top_n=top_n)
         for i, art in enumerate(candidates, 1):
             art["_curation_rank"] = i
             art["_curation_reason"] = "自动入选（候选不足）"
         return candidates[:top_n]
 
-    # Resolve provider config via strategy pattern (not hardcoded)
-    from ingest.providers import get_provider, resolve_api_key
+    # ── Pre-condition: API key MUST be available ──
+    from ingest.providers import get_provider
 
     prov = get_provider(provider)
-    api_key = resolve_api_key(prov.get("key_profile", provider))
+    api_key = _resolve_curation_api_key(provider)
     base_url = prov["base_url"]
     model = prov["model"]
     max_tokens = prov["max_tokens"]
     api_format = prov["api"]
     auth_header = prov["auth_header"]
+
+    _log_event("curation_started", candidates=len(candidates),
+               top_n=top_n, provider=provider, model=model)
 
     user_prompt = _build_curation_prompt(candidates, top_n)
 
@@ -587,11 +691,11 @@ def llm_curate(
 
             selections = _parse_llm_curation(content)
             if not selections:
-                print(
-                    "  ⚠️ LLM curation returned no valid selections, "
-                    "falling back to coarse filter"
+                _log_event("curation_failed", reason="no_valid_selections",
+                           candidates=len(candidates))
+                raise CuratorError(
+                    "LLM curation returned no valid selections"
                 )
-                return None
 
             # Map selections back to candidate articles by title
             result = []
@@ -620,13 +724,18 @@ def llm_curate(
                     result.append(matched)
 
             if result:
+                div = _source_diversity(result)
+                _log_event("curation_success", selected=len(result),
+                           unique_sources=div["unique_sources"],
+                           max_source_ratio=div["max_source_ratio"],
+                           simpson_d=div["simpson_d"])
                 return result
             else:
-                print(
-                    "  ⚠️ LLM curation could not match any selections, "
-                    "falling back to coarse filter"
+                _log_event("curation_failed", reason="no_title_matches",
+                           candidates=len(candidates))
+                raise CuratorError(
+                    "LLM curation could not match any selections to candidates"
                 )
-                return None
 
         except urllib.error.HTTPError as e:
             last_error = f"HTTP {e.code}"
@@ -634,13 +743,17 @@ def llm_curate(
                 wait = min(30 * (attempt + 1), 120) * (0.5 + random.random())
                 print(
                     f"  ⚠️ Curation 429 → retry in {wait:.0f}s "
-                    f"({attempt + 2}/{max_retries + 1})"
+                    f"({attempt + 2}/{max_retries + 1})",
+                    file=sys.stderr,
                 )
                 time.sleep(wait)
                 continue
             elif e.code >= 500 and attempt < max_retries:
                 wait = min(10 * (attempt + 1), 60) * (0.5 + random.random())
-                print(f"  ⚠️ Curation {e.code} → retry in {wait:.0f}s")
+                print(
+                    f"  ⚠️ Curation {e.code} → retry in {wait:.0f}s",
+                    file=sys.stderr,
+                )
                 time.sleep(wait)
                 continue
             break
@@ -656,21 +769,25 @@ def llm_curate(
                 wait = min(10 * (2**attempt), 60) * (0.5 + random.random())
                 print(
                     f"  ⚠️ Curation network → retry in {wait:.0f}s "
-                    f"({attempt + 2}/{max_retries + 1})"
+                    f"({attempt + 2}/{max_retries + 1})",
+                    file=sys.stderr,
                 )
                 time.sleep(wait)
                 continue
             break
 
+        except CuratorError:
+            raise  # Re-raise fail-fast errors
+
         except Exception as e:
             last_error = str(e)
             break
 
-    print(
-        f"  ⚠️ LLM curation failed after {max_retries + 1} attempts: "
-        f"{last_error}"
+    _log_event("curation_failed", reason="exhausted_retries",
+               attempts=max_retries + 1, last_error=str(last_error))
+    raise CuratorError(
+        f"LLM curation failed after {max_retries + 1} attempts: {last_error}"
     )
-    return None
 
 
 # ── Digest Generation ──────────────────────────────────────────
@@ -684,28 +801,49 @@ def generate_digest(
     Pipeline:
       1. SQL coarse filter → up to 50 candidates (ordered by overall_score)
       2. Topic dedup (built into get_curated_articles)
-      3. LLM curation → final Top N (skipped if use_llm=False or candidates ≤ top_n)
+      3. LLM curation → final Top N
 
-    Falls back to coarse-filtered candidates if LLM curation fails.
+    If LLM curation fails, the output includes a visible ⚠️ degradation banner.
+    Silent fallback is forbidden by design.
     """
+    _log_event("digest_started", days=days, top_n=top_n, use_llm=use_llm)
+
     # Step 1-2: Coarse filter + dedup (returns up to 50 candidates)
     candidates = get_curated_articles(days=days, top_n=50)
 
     if not candidates:
+        _log_event("digest_done", reason="no_candidates")
         return f"📭 最近 {days} 天暂无高质量洞见文章。"
 
-    # Step 3: LLM curation (only when we have more candidates than needed)
+    degraded = False
+    degrade_reason = ""
+
+    # Step 3: LLM curation
     if use_llm and len(candidates) > top_n:
-        curated = llm_curate(candidates, top_n=top_n)
-        if curated:
-            articles = curated
-        else:
-            # Fall back to coarse candidates
+        try:
+            articles = llm_curate(candidates, top_n=top_n)
+        except CuratorError as e:
+            # ── Visible degradation (NOT silent) ──
+            degraded = True
+            degrade_reason = str(e)
+            _log_event("digest_degraded", reason=degrade_reason,
+                       fallback="coarse_filter")
             articles = candidates[:top_n]
     else:
+        if not use_llm:
+            degraded = True
+            degrade_reason = "LLM 精选已禁用 (--no-llm)"
         articles = candidates[:top_n]
 
-    return _format_digest(articles, subtitle=f"最近 {days} 天")
+    div = _source_diversity(articles)
+    _log_event("digest_done", articles=len(articles),
+               unique_sources=div["unique_sources"],
+               max_source_ratio=div["max_source_ratio"],
+               simpson_d=div["simpson_d"],
+               degraded=degraded)
+
+    return _format_digest(articles, subtitle=f"最近 {days} 天",
+                          degraded=degraded, degrade_reason=degrade_reason)
 
 
 def main():
@@ -742,23 +880,32 @@ def main():
     if args.since_last:
         since_ts = load_digest_state()
         if since_ts is None:
-            # No state file → fall back to days=1
             days = 1
             candidates = get_curated_articles(
                 days=days, min_quality=args.min_quality, top_n=50
             )
 
+            degraded = False
+            degrade_reason = ""
             if use_llm and len(candidates) > args.top:
-                articles = llm_curate(candidates, top_n=args.top)
-                if articles is None:
+                try:
+                    articles = llm_curate(candidates, top_n=args.top)
+                except CuratorError as e:
+                    degraded = True
+                    degrade_reason = str(e)
                     articles = candidates[: args.top]
             else:
+                if not use_llm:
+                    degraded = True
+                    degrade_reason = "LLM 精选已禁用 (--no-llm)"
                 articles = candidates[: args.top]
 
             if args.json:
                 print(json.dumps(articles, ensure_ascii=False, indent=2))
             else:
-                print(_format_digest(articles, subtitle=f"最近 {days} 天"))
+                print(_format_digest(articles, subtitle=f"最近 {days} 天",
+                                     degraded=degraded,
+                                     degrade_reason=degrade_reason))
 
             if articles:
                 save_digest_state(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -767,11 +914,19 @@ def main():
                 since_ts, min_quality=args.min_quality, top_n=50
             )
 
+            degraded = False
+            degrade_reason = ""
             if use_llm and len(candidates) > args.top:
-                articles = llm_curate(candidates, top_n=args.top)
-                if articles is None:
+                try:
+                    articles = llm_curate(candidates, top_n=args.top)
+                except CuratorError as e:
+                    degraded = True
+                    degrade_reason = str(e)
                     articles = candidates[: args.top]
             else:
+                if not use_llm:
+                    degraded = True
+                    degrade_reason = "LLM 精选已禁用 (--no-llm)"
                 articles = candidates[: args.top]
 
             if args.json:
@@ -783,10 +938,11 @@ def main():
                     )
                 else:
                     print(
-                        _format_digest(articles, subtitle=f"Since {since_ts}")
+                        _format_digest(articles, subtitle=f"Since {since_ts}",
+                                       degraded=degraded,
+                                       degrade_reason=degrade_reason)
                     )
 
-            # Update state with current time
             if articles:
                 save_digest_state(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     else:
@@ -794,18 +950,28 @@ def main():
             days=args.days, min_quality=args.min_quality, top_n=50
         )
 
+        degraded = False
+        degrade_reason = ""
         if use_llm and len(candidates) > args.top:
-            articles = llm_curate(candidates, top_n=args.top)
-            if articles is None:
+            try:
+                articles = llm_curate(candidates, top_n=args.top)
+            except CuratorError as e:
+                degraded = True
+                degrade_reason = str(e)
                 articles = candidates[: args.top]
         else:
+            if not use_llm:
+                degraded = True
+                degrade_reason = "LLM 精选已禁用 (--no-llm)"
             articles = candidates[: args.top]
 
         if args.json:
             print(json.dumps(articles, ensure_ascii=False, indent=2))
         else:
             print(
-                _format_digest(articles, subtitle=f"最近 {args.days} 天")
+                _format_digest(articles, subtitle=f"最近 {args.days} 天",
+                               degraded=degraded,
+                               degrade_reason=degrade_reason)
             )
 
 

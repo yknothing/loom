@@ -1,6 +1,9 @@
 #!/bin/bash
 # smoke-test.sh — Pipeline health check
 # Run daily via cron or manually. Exit 0 = healthy, 1 = unhealthy.
+#
+# Updated 2026-06-16: Added semantic checks for LLM curation, source diversity,
+# and digest content quality. The old "file exists" check was insufficient.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -88,7 +91,7 @@ else
 fi
 echo ""
 
-# 3. Digest freshness
+# 3. Digest freshness + semantic quality
 echo "── Digest ──"
 TODAY=$(date +%Y-%m-%d)
 DIGEST_FILE="$WIKI_DIR/daily/$TODAY.md"
@@ -98,6 +101,29 @@ if [ -f "$DIGEST_FILE" ]; then
         pass "Today's digest exists ($SIZE bytes)"
     else
         warn "Today's digest too small ($SIZE bytes)"
+    fi
+
+    # ── Semantic check 1: LLM curation executed? ──
+    if grep -q "🎯 入选理由" "$DIGEST_FILE"; then
+        pass "LLM curation: 入选理由 present (curation executed)"
+    elif grep -q "⚠️.*降级模式" "$DIGEST_FILE"; then
+        warn "LLM curation: degraded (check stderr log for reason)"
+    else
+        fail "LLM curation: no 入选理由 and no degradation banner — curation may have silently failed"
+    fi
+
+    # ── Semantic check 2: Source diversity ──
+    SOURCE_COUNT=$(grep -c "来源:" "$DIGEST_FILE" 2>/dev/null || echo "0")
+    if [ "$SOURCE_COUNT" -ge 3 ]; then
+        # Count unique sources (macOS-compatible: no -P flag)
+        UNIQUE_SOURCES=$(grep "来源:" "$DIGEST_FILE" 2>/dev/null | sed 's/.*来源: //' | sed 's/ *$//' | sort -u | wc -l | tr -d ' ')
+        if [ "$UNIQUE_SOURCES" -ge 3 ]; then
+            pass "Source diversity: $UNIQUE_SOURCES unique sources / $SOURCE_COUNT articles"
+        else
+            warn "Source diversity: only $UNIQUE_SOURCES unique sources in $SOURCE_COUNT articles (may indicate single-source dominance)"
+        fi
+    else
+        warn "Source diversity: too few articles to assess ($SOURCE_COUNT)"
     fi
 else
     fail "Today's digest missing: $DIGEST_FILE"
@@ -139,6 +165,24 @@ if echo "$PROBE_RESULT" | grep -q "^OK"; then
     pass "Mimo: $PROBE_RESULT"
 else
     fail "Mimo: $PROBE_RESULT"
+fi
+echo ""
+
+# 5. API key availability (new — verifies auth path for all modules)
+echo "── Auth ──"
+AUTH_OK=$(python3 -c "
+import sys; sys.path.insert(0, '$SCRIPT_DIR')
+from ingest.providers import resolve_api_key
+try:
+    key = resolve_api_key('xiaomimimo')
+    print('OK' if key else 'FAIL')
+except Exception as e:
+    print(f'FAIL: {e}')
+" 2>/dev/null)
+if [ "$AUTH_OK" = "OK" ]; then
+    pass "API key: xiaomimimo available"
+else
+    fail "API key: xiaomimimo unavailable ($AUTH_OK)"
 fi
 echo ""
 
