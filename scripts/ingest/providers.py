@@ -163,7 +163,7 @@ def resolve_api_key(profile: str) -> str:
         if (name == profile or conf.get("key_profile") == profile) and conf.get("api_key"):
             return str(conf["api_key"])
 
-    # Legacy: openclaw auth-profiles.json
+    # Legacy: openclaw auth-profiles.json (gateway may inject during exec)
     auth_path = Path.home() / ".openclaw/agents/leader/agent/auth-profiles.json"
     if auth_path.exists():
         try:
@@ -171,6 +171,27 @@ def resolve_api_key(profile: str) -> str:
             key = auth.get("profiles", {}).get(f"{profile}:default", {}).get("key")
             if key:
                 return key
+        except Exception:
+            pass
+
+    # OpenClaw SQLite auth store (canonical source, always available)
+    db_path = Path.home() / ".openclaw/agents/leader/agent/openclaw-agent.sqlite"
+    if db_path.exists():
+        try:
+            import sqlite3 as _sql
+            conn = _sql.connect(str(db_path))
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT store_json FROM auth_profile_store WHERE store_key = 'primary'",
+            )
+            row = cur.fetchone()
+            conn.close()
+            if row:
+                profiles = json.loads(row[0]).get("profiles", {})
+                stored = profiles.get(f"{profile}:default", {})
+                key = stored.get("key") or stored.get("api_key") or stored.get("apiKey")
+                if key:
+                    return key
         except Exception:
             pass
 
