@@ -187,11 +187,11 @@ def _pub_date_from_filepath(filepath: str) -> Optional[date]:
     return None
 
 
-def _recency_weight(pub_date: Optional[date], half_life_days: int = 180) -> float:
-    """Exponential decay: 1.0 today, 0.5 at half_life, ~0 at 2+ years.
+def _recency_weight(pub_date: Optional[date], half_life_days: int = 30) -> float:
+    """Exponential decay: 1.0 today, 0.5 at 30 days, ~0.25 at 60 days.
 
-    Prevents old articles (e.g. 2016 Dan Luu posts ingested recently)
-    from dominating the coarse filter over genuinely new content.
+    Prevents old articles from dominating the coarse filter.
+    (2026-06-18: changed from 180→30 days half-life for daily/weekly digests.)
     """
     if pub_date is None:
         return 1.0
@@ -234,6 +234,20 @@ def _row_to_article(row) -> dict:
         "_pub_date": pub_date,
         "filepath": row["filepath"],
     }
+
+
+def _pub_date_filter(max_days_old: int) -> str:
+    """SQL fragment: exclude articles whose RSS filename date is too old.
+
+    Extracts date from filepath like '.../2026-05-07-article.md' and filters
+    to max_days_old. Uses SQLite date() for comparison.
+    """
+    # The filepath basename starts with YYYY-MM-DD for RSS articles.
+    # Use substr to extract and compare.
+    return (
+        f"date(substr(t.filepath, instr(t.filepath, 'raw/rss/') + 8, 10)) "
+        f">= date('now', '-{max_days_old} days')"
+    )
 
 
 # Shared SQL column list for both query functions.
@@ -285,6 +299,7 @@ def get_curated_articles_since(
         WHERE t.status = 'done'
           AND r.quality_score >= ?
           AND t.completed_at > ?
+          AND {_pub_date_filter(14)}
         ORDER BY COALESCE(r.overall_score, r.quality_score) DESC
         LIMIT 50
     """, (min_quality, since_ts))
@@ -343,6 +358,7 @@ def get_curated_articles(
         WHERE t.status = 'done'
           AND r.quality_score >= ?
           AND t.completed_at >= ?
+          AND {_pub_date_filter(days * 2)}
         ORDER BY COALESCE(r.overall_score, r.quality_score) DESC
         LIMIT 50
     """, (min_quality, cutoff_str))
@@ -446,6 +462,7 @@ def _format_digest(articles: list[dict], subtitle: str,
     for i, art in enumerate(articles, 1):
         source = _resolve_source(art.get("filepath", ""))
         source_attr = f" — 来源: {source}" if source else ""
+        lines.append("")
         lines.append(f"**{i}. {art['title']}**{source_attr}")
         if art.get("title_zh") and art["title_zh"] != art["title"]:
             lines.append(f"   _{art['title_zh']}_")

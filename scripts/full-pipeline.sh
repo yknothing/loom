@@ -216,22 +216,45 @@ sys.path.insert(0, os.environ['SCRIPT_DIR'])
 from curator import generate_digest, load_digest_state, save_digest_state
 from datetime import datetime
 
-# Use --since-last to avoid repeating articles across days
+# --since-last mode: only include genuinely new articles.
+# NO fallback to days=7 — if there are no new articles, say so explicitly.
+# (2026-06-18: fallback was silently surfacing old articles ingested days ago.)
 since_ts = load_digest_state()
 if since_ts:
     from curator import get_curated_articles_since
-    articles = get_curated_articles_since(since_ts, top_n=10)
+    articles = get_curated_articles_since(since_ts, top_n=50)
+    if len(articles) > 10:
+        from curator import llm_curate, CuratorError
+        try:
+            articles = llm_curate(articles, top_n=10)
+        except CuratorError:
+            articles = articles[:10]
+    else:
+        articles = articles[:10]
     if articles:
         from curator import _format_digest
-        digest = _format_digest(articles, subtitle=f'Since {since_ts}')
+        digest = _format_digest(articles, subtitle=f'增量精选 (since {since_ts})')
         save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     else:
-        # Fall back to 7-day window if no new articles since last digest
-        digest = generate_digest(top_n=10)
-        save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        digest = f'📭 今日无新内容入库。(上次 digest: {since_ts})\\n\\n可能原因：RSS 抓取失败或 ingest 未完成。'
+        # Do NOT update state — next run will retry the same window
 else:
-    digest = generate_digest(top_n=10)
-    save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    # First-ever run: use 1-day window
+    articles = get_curated_articles(days=1, top_n=50)
+    if len(articles) > 10:
+        from curator import llm_curate, CuratorError
+        try:
+            articles = llm_curate(articles, top_n=10)
+        except CuratorError:
+            articles = articles[:10]
+    else:
+        articles = articles[:10]
+    if articles:
+        from curator import _format_digest
+        digest = _format_digest(articles, subtitle='最近 1 天')
+        save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    else:
+        digest = '📭 暂无文章入库。'
 print(digest)
 " 2>&1) && DIG_RC=$? || DIG_RC=$?
 
