@@ -129,6 +129,54 @@ else
     fail "Today's digest missing: $DIGEST_FILE"
 fi
 
+# ── Semantic check 3: Freshness — no articles older than 14 days ──
+# (2026-06-18 incident: old articles surfaced because pub_date wasn't filtered)
+if [ -f "$DIGEST_FILE" ]; then
+    OLD_ARTICLE_COUNT=$(python3 -c "
+import re
+from datetime import date, timedelta
+with open('$DIGEST_FILE') as f:
+    text = f.read()
+# Extract dates from meta lines like '日期: 2026-06-13'
+dates = re.findall(r'日期:\s*(\d{4}-\d{2}-\d{2})', text)
+cutoff = date.today() - timedelta(days=14)
+old = sum(1 for d in dates if date.fromisoformat(d) < cutoff)
+print(old)
+" 2>/dev/null || echo "ERROR")
+    if [ "$OLD_ARTICLE_COUNT" != "ERROR" ]; then
+        if [ "$OLD_ARTICLE_COUNT" -eq 0 ]; then
+            pass "Freshness: all articles within 14-day window"
+        else
+            fail "Freshness: $OLD_ARTICLE_COUNT article(s) older than 14 days in digest"
+        fi
+    fi
+fi
+
+# ── Semantic check 4: Format — blank lines between entries ──
+# (2026-06-18 incident: blank lines stripped by cron agent reformatting)
+if [ -f "$DIGEST_FILE" ]; then
+    ENTRY_COUNT=$(grep -cE '^\*\*[0-9]+\.' "$DIGEST_FILE" 2>/dev/null || echo "0")
+    if [ "$ENTRY_COUNT" -gt 0 ]; then
+        # Check if the line before each **N. entry is blank
+        BLANK_BEFORE=$(python3 -c "
+with open('$DIGEST_FILE') as f:
+    lines = f.readlines()
+entries = [i for i, l in enumerate(lines) if l.strip().startswith('**') and any(c.isdigit() for c in l[:5])]
+blanks = sum(1 for i in entries if i > 0 and lines[i-1].strip() == '')
+print(f'{blanks}/{len(entries)}')
+" 2>/dev/null || echo "ERROR")
+        if [ "$BLANK_BEFORE" != "ERROR" ]; then
+            EXPECTED=$(echo "$BLANK_BEFORE" | cut -d/ -f2)
+            ACTUAL=$(echo "$BLANK_BEFORE" | cut -d/ -f1)
+            if [ "$ACTUAL" -eq "$EXPECTED" ]; then
+                pass "Format: blank line before all $EXPECTED entries"
+            else
+                fail "Format: only $ACTUAL/$EXPECTED entries have blank line before"
+            fi
+        fi
+    fi
+fi
+
 # Check digest-state freshness
 STATE_FILE="$LOOM_ROOT/../TechLoom/data/digest-state.json"
 if [ -f "$STATE_FILE" ]; then

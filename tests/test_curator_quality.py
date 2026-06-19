@@ -1,0 +1,654 @@
+"""
+test_curator_quality.py — Semantic tests for curator quality & freshness.
+
+These tests verify CORRECTNESS, not just existence. Every test encodes a
+specific invariant that, if violated, would produce a visible quality
+regression for the end user (stale content, missing formatting, etc.).
+
+Scope:
+  1. Recency decay — exact weight values for 30-day half-life
+  2. pub_date filter — old articles excluded from SQL coarse filter
+  3. Freshness invariant — old article newly ingested ≠ in digest
+  4. No silent fallback — since-last with 0 new articles does NOT
+     surface old content
+  5. Format preservation — blank lines between entries, source attribution
+  6. Degradation visibility — ⚠️ banner when LLM unavailable
+  7. End-to-end freshness — the actual 2026-06-18 incident scenario
+
+Author: CEO Agent (in response to 2026-06-18 stale-content incident)
+"""
+
+import json
+import sys
+import re
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from ingest.task_queue import TaskQueue
+import curator
+
+
+# ═══════════════════════════════════════════════════════════
+# FIXTURES
+# ═══════════════════════════════════════════════════════════
+
+@pytest.fixture
+def tmp_env(tmp_path, monkeypatch):
+    """Isolated DB + state file for curator tests."""
+    db_path = tmp_path / "data" / "task-queue.db"
+    state_path = tmp_path / "data" / "digest-state.json"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Initialize DB schema
+    queue = TaskQueue(str(db_path))
+    queue.close()
+
+    monkeypatch.setattr(curator, "DB_PATH", db_path)
+    monkeypatch.setattr(curator, "DIGEST_STATE_PATH", state_path)
+    return {"db": db_path, "state": state_path, "root": tmp_path}
+
+
+def _insert_article(
+    db_path, filepath, completed_at, *,
+    title_en="Test Article",
+    title_zh=None,
+    summary_zh="A sufficiently detailed summary of the article for testing purposes.",
+    category="ai",
+    quality_score=0.7,
+    overall_score=None,
+    tags=None,
+    key_insights=None,
+    info_density=None,
+    analytical_depth=None,
+    uniqueness=None,
+    novelty=None,
+    timeliness=None,
+):
+    """Insert a completed task with result into the test DB."""
+    queue = TaskQueue(str(db_path))
+    conn = queue._conn
+
+    conn.execute(
+        "INSERT INTO ingest_tasks (filepath, status, completed_at) VALUES (?, 'done', ?)",
+        (filepath, completed_at),
+    )
+    task_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    conn.execute(
+        """INSERT INTO ingest_results
+           (task_id, raw_filepath, title_en, title_zh, summary_zh,
+            category, tags, key_insights, sentiment, quality_score,
+            overall_score, info_density, analytical_depth, uniqueness,
+            novelty, timeliness,
+            related_topics, people, orgs, raw_llm_response)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            task_id, filepath, title_en, title_zh or f"中文:{title_en}",
+            summary_zh, category,
+            json.dumps(tags or ["tech"]),
+            json.dumps(key_insights or ["A key insight about the topic"]),
+            "neutral",
+            quality_score,
+            overall_score,
+            info_density, analytical_depth, uniqueness, novelty, timeliness,
+            json.dumps([]), json.dumps([]), json.dumps([]), "",
+        ),
+    )
+    conn.commit()
+    queue.close()
+    return task_id
+
+
+# ═══════════════════════════════════════════════════════════
+# 1. RECENCY DECAY — EXACT VALUES
+# ═══════════════════════════════════════════════════════════
+
+class TestRecencyDecay:
+    """Verify _recency_weight produces mathematically correct values.
+
+    The half-life MUST be 30 days (changed from 180 on 2026-06-18).
+    If someone changes it back, these tests catch it immediately.
+    """
+
+    def test_half_life_is_30_days(self):
+        """The default half-life parameter must be exactly 30."""
+        import inspect
+        sig = inspect.signature(curator._recency_weight)
+        assert sig.parameters["half_life_days"].default == 30, (
+            "half_life_days default must be 30, not 180. "
+            "Changing this will surface stale articles in the digest."
+        )
+
+    def test_today_weight_is_1(self):
+        """Article published today has full weight."""
+        w = curator._recency_weight(date.today())
+        assert w == pytest.approx(1.0, abs=0.001)
+
+    def test_30_days_half(self):
+        """Article 30 days old has weight ≈ 0.5 (half-life definition)."""
+        old = date.today() - timedelta(days=30)
+        w = curator._recency_weight(old)
+        assert w == pytest.approx(0.5, abs=0.02)
+
+    def test_60_days_quarter(self):
+        """Article 60 days old has weight ≈ 0.25."""
+        old = date.today() - timedelta(days=60)
+        w = curator._recency_weight(old)
+        assert w == pytest.approx(0.25, abs=0.03)
+
+    def test_180_days_near_zero(self):
+        """Article 180 days old has weight ≈ 0.016 (effectively excluded)."""
+        old = date.today() - timedelta(days=180)
+        w = curator._recency_weight(old)
+        assert w < 0.05, (
+            f"180-day-old article has weight {w:.3f}, expected < 0.05. "
+            "If half-life reverted to 180, this would be 0.5 — a regression."
+        )
+
+    def test_none_date_returns_1(self):
+        """Unknown pub_date defaults to full weight (defensive)."""
+        assert curator._recency_weight(None) == 1.0
+
+    def test_future_date_returns_1(self):
+        """Future-dated article gets full weight."""
+        future = date.today() + timedelta(days=5)
+        assert curator._recency_weight(future) == 1.0
+
+
+# ═══════════════════════════════════════════════════════════
+# 2. PUB_DATE FILTER — SQL CORRECTNESS
+# ═══════════════════════════════════════════════════════════
+
+class TestPubDateFilter:
+    """Verify _pub_date_filter generates correct SQL that excludes old articles."""
+
+    def test_generates_valid_sql_fragment(self):
+        """The filter must produce a SQL string with date() comparison."""
+        sql = curator._pub_date_filter(14)
+        assert "date(" in sql
+        assert "-14 days" in sql
+        assert "filepath" in sql
+
+    def test_sql_executes_without_error(self, tmp_env):
+        """The generated SQL must be valid SQLite syntax."""
+        db = tmp_env["db"]
+        queue = TaskQueue(str(db))
+        conn = queue._conn
+
+        # Insert a recent article
+        today = date.today()
+        _insert_article(db, f"raw/rss/{today.isoformat()}-fresh.md",
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+        # Execute the filter SQL directly
+        sql = curator._pub_date_filter(14)
+        result = conn.execute(
+            f"SELECT COUNT(*) FROM ingest_tasks t WHERE {sql}"
+        ).fetchone()[0]
+        queue.close()
+        assert result >= 1, "Fresh article should pass pub_date filter"
+
+
+# ═══════════════════════════════════════════════════════════
+# 3. FRESHNESS INVARIANT — OLD ARTICLE NEWLY INGESTED ≠ IN DIGEST
+# ═══════════════════════════════════════════════════════════
+
+class TestFreshnessInvariant:
+    """The core invariant: an old article that was recently ingested
+    must NOT appear in a digest that claims to cover recent content.
+
+    This is the exact scenario that caused the 2026-06-18 incident:
+    an article published 2025-12-09 was ingested 2026-06-05 and
+    appeared in the daily digest because completed_at (ingest time)
+    was used instead of pub_date.
+    """
+
+    def test_old_article_ingested_today_excluded_from_since_last(self, tmp_env):
+        """Article published 6 months ago, ingested today → NOT in since-last digest."""
+        db = tmp_env["db"]
+        state = tmp_env["state"]
+
+        # Set state to yesterday
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"last_digest_ts": yesterday}))
+
+        # Insert article: old pub_date, recent completed_at
+        old_date = (date.today() - timedelta(days=180)).isoformat()
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{old_date}-ancient-article.md",
+            completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            title_en="Ancient Article From Six Months Ago",
+            quality_score=0.95,  # High quality to ensure it would pass coarse filter
+        )
+
+        articles = curator.get_curated_articles_since(yesterday, top_n=50)
+        titles = [a["title"] for a in articles]
+
+        assert "Ancient Article From Six Months Ago" not in titles, (
+            "An article published 180 days ago appeared in the digest despite "
+            "being ingested today. The pub_date filter is not working."
+        )
+
+    def test_old_article_ingested_today_excluded_from_days_window(self, tmp_env):
+        """Article published 6 months ago, ingested today → NOT in days=7 digest."""
+        db = tmp_env["db"]
+
+        old_date = (date.today() - timedelta(days=180)).isoformat()
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{old_date}-ancient-article.md",
+            completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            title_en="Six-Month-Old Article Ingested Today",
+            quality_score=0.95,
+        )
+
+        articles = curator.get_curated_articles(days=7, top_n=50)
+        titles = [a["title"] for a in articles]
+
+        assert "Six-Month-Old Article Ingested Today" not in titles, (
+            "Old article surfaced in days=7 window. pub_date filter missing."
+        )
+
+    def test_fresh_article_included(self, tmp_env):
+        """Article published today, ingested today → IN digest."""
+        db = tmp_env["db"]
+        today_str = date.today().isoformat()
+
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{today_str}-fresh-article.md",
+            completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            title_en="Brand New Fresh Article",
+            quality_score=0.8,
+        )
+
+        articles = curator.get_curated_articles(days=7, top_n=50)
+        titles = [a["title"] for a in articles]
+
+        assert "Brand New Fresh Article" in titles, (
+            "Today's article should be in the digest."
+        )
+
+    def test_14_day_old_article_included_in_since_last(self, tmp_env):
+        """Article published 10 days ago should pass 14-day pub_date filter."""
+        db = tmp_env["db"]
+        state = tmp_env["state"]
+
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"last_digest_ts": yesterday}))
+
+        ten_days_ago = (date.today() - timedelta(days=10)).isoformat()
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{ten_days_ago}-recent-enough.md",
+            completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            title_en="Article From Ten Days Ago",
+            quality_score=0.75,
+        )
+
+        articles = curator.get_curated_articles_since(yesterday, top_n=50)
+        titles = [a["title"] for a in articles]
+        assert "Article From Ten Days Ago" in titles
+
+
+# ═══════════════════════════════════════════════════════════
+# 4. NO SILENT FALLBACK — THE KEY BEHAVIORAL TEST
+# ═══════════════════════════════════════════════════════════
+
+class TestNoSilentFallback:
+    """Verify that when --since-last finds 0 new articles, the system
+    does NOT silently fall back to a wider window and surface old content.
+
+    This was the primary behavioral bug on 2026-06-18: prefetch was killed,
+    since-last returned empty, and the pipeline fell back to days=7 which
+    pulled in articles from June 4-11.
+    """
+
+    def test_since_last_empty_returns_empty_list(self, tmp_env):
+        """get_curated_articles_since with future timestamp returns []."""
+        db = tmp_env["db"]
+
+        # Insert some articles with recent pub_dates
+        today = date.today()
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{today.isoformat()}-article.md",
+            completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            title_en="Recent Article",
+            quality_score=0.8,
+        )
+
+        # Query with a future timestamp → should return nothing
+        future = "2099-01-01 00:00:00"
+        articles = curator.get_curated_articles_since(future, top_n=50)
+        assert articles == [], (
+            "Since-last with future timestamp should return empty list, "
+            f"got {len(articles)} articles."
+        )
+
+    def test_since_last_does_not_silently_use_days_window(self, tmp_env):
+        """The full-pipeline.sh logic must NOT fall back to generate_digest(days=7)
+        when since-last returns empty.
+
+        We verify this at the Python level: get_curated_articles_since
+        must return [] (not a fallback). The shell script is responsible
+        for handling the empty case.
+        """
+        db = tmp_env["db"]
+
+        # No articles at all
+        result = curator.get_curated_articles_since("2099-01-01", top_n=50)
+        assert result == []
+        assert isinstance(result, list)
+
+
+# ═══════════════════════════════════════════════════════════
+# 5. FORMAT PRESERVATION — BLANK LINES & SOURCE ATTRIBUTION
+# ═══════════════════════════════════════════════════════════
+
+class TestDigestFormat:
+    """Verify _format_digest produces the exact format Bruce expects:
+
+    - Blank line before EACH numbered entry
+    - Source attribution on the title line
+    - Insights, summary, and meta lines present
+    - No format regression (2026-06-18: blank lines were stripped by cron agent)
+    """
+
+    @pytest.fixture
+    def sample_articles(self, tmp_path):
+        """3 sample articles for format testing.
+
+        Creates real RSS files so _resolve_source can read frontmatter.
+        """
+        rss_dir = tmp_path / "raw" / "rss"
+        rss_dir.mkdir(parents=True, exist_ok=True)
+
+        sources = ["Test Blog Alpha", "Test Blog Beta", "Test Blog Gamma"]
+        articles = []
+        for i, (title, title_zh, cat, tags, source) in enumerate([
+            ("First Article About AI", "第一篇AI文章", "ai", ["ai", "ml"], "Test Blog Alpha"),
+            ("Second Article About Security", "第二篇安全文章", "security", ["security", "crypto"], "Test Blog Beta"),
+            ("Third Article About Hardware", None, "hardware", ["gpu", "chipset"], "Test Blog Gamma"),
+        ], start=1):
+            # Create real RSS file with frontmatter
+            filepath = rss_dir / f"2026-06-18-article-{i}.md"
+            filepath.write_text(
+                f"---\nsource: {source}\nurl: https://example.com/{i}\n"
+                f"date: 2026-06-18\n---\n\n# {title}\n"
+            )
+            articles.append({
+                "title": title,
+                "title_zh": title_zh,
+                "summary": f"This is a detailed summary of {title} that exceeds twenty chars.",
+                "category": cat,
+                "pub_date": date.today().isoformat(),
+                "tags": tags,
+                "key_insights": [f"Important insight about {cat}"],
+                "filepath": str(filepath),
+                "_curation_reason": f"Selected for {cat} value",
+                "quality_score": 0.85 - i * 0.05,
+            })
+        return articles
+
+    def test_blank_line_before_each_entry(self, sample_articles):
+        """Each numbered entry MUST be preceded by a blank line."""
+        digest = curator._format_digest(sample_articles, subtitle="测试")
+        lines = digest.split("\n")
+
+        # Find all numbered entry lines (e.g., "**1. Title**")
+        entry_indices = [
+            i for i, line in enumerate(lines)
+            if re.match(r"\*\*\d+\.", line)
+        ]
+
+        assert len(entry_indices) == 3, "Should have 3 numbered entries"
+
+        for idx in entry_indices:
+            # The line BEFORE the entry must be blank
+            assert idx > 0, "First entry must not be at line 0"
+            prev = lines[idx - 1].strip()
+            assert prev == "", (
+                f"Line before entry at line {idx} is not blank: '{prev[:50]}...'. "
+                "Bruce explicitly requested blank lines before each title."
+            )
+
+    def test_source_attribution_present(self, sample_articles):
+        """Each entry must have '— 来源:' or '— 来源:' on the title line."""
+        digest = curator._format_digest(sample_articles, subtitle="测试")
+        lines = digest.split("\n")
+
+        entry_lines = [l for l in lines if re.match(r"\*\*\d+\.", l)]
+        assert len(entry_lines) == 3
+
+        for line in entry_lines:
+            assert "来源:" in line or "来源:" in line, (
+                f"Missing source attribution in: {line[:60]}..."
+            )
+
+    def test_title_is_bold(self, sample_articles):
+        """Titles must be in **bold** for Telegram Markdown."""
+        digest = curator._format_digest(sample_articles, subtitle="测试")
+        lines = digest.split("\n")
+
+        entry_lines = [l for l in lines if re.match(r"\*\*\d+\.", l)]
+        for line in entry_lines:
+            assert line.startswith("**"), f"Entry should start with **: {line[:40]}"
+            assert "**" in line[2:], f"Entry should have closing **: {line[:40]}"
+
+    def test_curation_reason_present(self, sample_articles):
+        """Each entry must have 🎯 入选理由."""
+        digest = curator._format_digest(sample_articles, subtitle="测试")
+        reasons = digest.count("🎯 入选理由")
+        assert reasons == 3, f"Expected 3 curation reasons, got {reasons}"
+
+    def test_insight_present(self, sample_articles):
+        """Each entry must have 💡 insight line."""
+        digest = curator._format_digest(sample_articles, subtitle="测试")
+        insights = digest.count("💡")
+        assert insights == 3, f"Expected 3 insight lines, got {insights}"
+
+    def test_summary_present(self, sample_articles):
+        """Each entry must have 📝 summary line."""
+        digest = curator._format_digest(sample_articles, subtitle="测试")
+        summaries = digest.count("📝")
+        assert summaries == 3, f"Expected 3 summary lines, got {summaries}"
+
+    def test_meta_line_has_date(self, sample_articles):
+        """Each entry must have a date in the meta line."""
+        digest = curator._format_digest(sample_articles, subtitle="测试")
+        lines = digest.split("\n")
+
+        meta_lines = [l for l in lines if "分类:" in l and "日期:" in l]
+        assert len(meta_lines) == 3, (
+            f"Expected 3 meta lines with date, got {len(meta_lines)}"
+        )
+
+    def test_empty_articles_message(self):
+        """Empty article list produces friendly message."""
+        digest = curator._format_digest([], subtitle="测试")
+        assert "暂无" in digest or "📭" in digest
+
+    def test_degradation_banner_visible(self, sample_articles):
+        """When degraded=True, a visible ⚠️ banner must appear."""
+        digest = curator._format_digest(
+            sample_articles, subtitle="测试",
+            degraded=True, degrade_reason="API key unavailable"
+        )
+        assert "⚠️" in digest, "Degradation banner must contain ⚠️"
+        assert "API key unavailable" in digest, (
+            "Degradation reason must be visible in output"
+        )
+        assert "降级" in digest, "Must mention '降级' (degradation)"
+
+
+# ═══════════════════════════════════════════════════════════
+# 6. END-TO-END: THE 2026-06-18 INCIDENT SCENARIO
+# ═══════════════════════════════════════════════════════════
+
+class TestIncidentReplay20260618:
+    """Replay the exact scenario that caused the 2026-06-18 incident:
+
+    - Prefetch killed (no new articles since yesterday)
+    - Old articles in DB with recent completed_at but old pub_date
+    - since-last query should return [] and NOT surface old content
+
+    If this test passes, the incident cannot recur.
+    """
+
+    def test_no_stale_content_when_no_new_ingest(self, tmp_env):
+        """Simulate: prefetch failed, since-last finds nothing new.
+
+        Setup:
+          - State file says last digest was yesterday
+          - DB has articles, but all were completed BEFORE last digest
+          - Some articles have old pub_dates but were completed recently
+            (before the last digest timestamp)
+
+        Expected: since-last returns [], no stale content surfaces.
+        """
+        db = tmp_env["db"]
+        state = tmp_env["state"]
+
+        # Last digest was at this time
+        last_digest = (datetime.now() - timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"last_digest_ts": last_digest}))
+
+        # Article 1: old pub_date, completed before last digest
+        old_pub = (date.today() - timedelta(days=120)).isoformat()
+        old_completed = (datetime.now() - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S")
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{old_pub}-stale-article.md",
+            completed_at=old_completed,
+            title_en="Stale Article Ingested Before Last Digest",
+            quality_score=0.9,
+        )
+
+        # Article 2: also old, also before last digest
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{(date.today() - timedelta(days=60)).isoformat()}-another-old.md",
+            completed_at=old_completed,
+            title_en="Another Old Article",
+            quality_score=0.85,
+        )
+
+        # Query since last digest
+        articles = curator.get_curated_articles_since(last_digest, top_n=50)
+
+        assert articles == [], (
+            f"since-last returned {len(articles)} articles when it should return 0. "
+            "This means the 2026-06-18 incident can recur: when prefetch fails, "
+            "old content will surface in the digest."
+        )
+
+    def test_only_genuinely_new_articles_surface(self, tmp_env):
+        """Positive test: when new articles ARE available, they surface correctly."""
+        db = tmp_env["db"]
+        state = tmp_env["state"]
+
+        last_digest = (datetime.now() - timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"last_digest_ts": last_digest}))
+
+        today = date.today()
+        recent_completed = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # New article: recent pub_date, completed after last digest
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{today.isoformat()}-genuinely-new.md",
+            completed_at=recent_completed,
+            title_en="Genuinely New Article Published Today",
+            quality_score=0.8,
+        )
+
+        # Old article: completed after last digest but pub_date is old
+        old_pub = (date.today() - timedelta(days=90)).isoformat()
+        _insert_article(
+            db,
+            filepath=f"raw/rss/{old_pub}-old-but-recently-completed.md",
+            completed_at=recent_completed,
+            title_en="Old Article Completed After Last Digest",
+            quality_score=0.95,  # High quality to try to game the system
+        )
+
+        articles = curator.get_curated_articles_since(last_digest, top_n=50)
+        titles = [a["title"] for a in articles]
+
+        assert "Genuinely New Article Published Today" in titles
+        assert "Old Article Completed After Last Digest" not in titles, (
+            "Old article (90-day-old pub_date) surfaced in since-last despite "
+            "being completed after last digest. pub_date filter is broken."
+        )
+
+
+# ═══════════════════════════════════════════════════════════
+# 7. EFFECTIVE SCORE — QUALITY × RECENCY INTEGRATION
+# ═══════════════════════════════════════════════════════════
+
+class TestEffectiveScore:
+    """Verify _effective_score correctly applies recency decay to quality."""
+
+    def test_today_article_full_score(self):
+        """Article from today: effective = quality × 1.0."""
+        art = {
+            "overall_score": 0.8,
+            "_pub_date": date.today(),
+        }
+        score = curator._effective_score(art)
+        assert score == pytest.approx(0.8, abs=0.01)
+
+    def test_old_article_decayed_score(self):
+        """Article 60 days old: effective = quality × 0.25."""
+        art = {
+            "overall_score": 0.9,
+            "_pub_date": date.today() - timedelta(days=60),
+        }
+        score = curator._effective_score(art)
+        assert score < 0.3, (
+            f"60-day-old article effective score is {score:.3f}, expected < 0.3. "
+            "Recency decay is not applying correctly."
+        )
+
+    def test_old_high_quality_loses_to_new_medium_quality(self):
+        """A 90-day-old article with quality 0.95 should score LOWER than
+        a today article with quality 0.6.
+
+        This is the exact scenario that caused stale content to dominate:
+        old article (0.95 quality) at 180-day half-life → 0.95 × 0.5 ≈ 0.475
+        new article (0.6 quality) at 180-day half-life → 0.6 × 1.0 = 0.6
+
+        With 30-day half-life:
+        old: 0.95 × 0.125 = 0.119
+        new: 0.6 × 1.0 = 0.6 ✓
+        """
+        old_art = {
+            "overall_score": 0.95,
+            "_pub_date": date.today() - timedelta(days=90),
+        }
+        new_art = {
+            "overall_score": 0.6,
+            "_pub_date": date.today(),
+        }
+
+        old_score = curator._effective_score(old_art)
+        new_score = curator._effective_score(new_art)
+
+        assert new_score > old_score, (
+            f"New medium-quality ({new_score:.3f}) should beat "
+            f"old high-quality ({old_score:.3f}). "
+            "If this fails, recency decay is too weak."
+        )

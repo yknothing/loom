@@ -106,16 +106,22 @@ def test_filters_by_completed_at(tmp_env, capsys):
     db_path = tmp_env["db"]
     state_path = tmp_env["state"]
 
-    # State says last digest was at this time
+    from datetime import date as _date, timedelta as _td
+    today = _date.today()
+    yesterday_str = (today - _td(days=1)).strftime("%Y-%m-%d 12:00:00")
+    old_date = (today - _td(days=3)).isoformat()
+    new_date = today.isoformat()
+
+    # State says last digest was yesterday
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps({"last_digest_ts": "2026-06-03 12:00:00"}))
+    state_path.write_text(json.dumps({"last_digest_ts": yesterday_str}))
 
     queue = TaskQueue(str(db_path))
-    # Old article - should be excluded
-    _insert_article(queue, "2026-06-01-old.md", "2026-06-01 10:00:00",
+    # Old article (completed before last digest) - should be excluded
+    _insert_article(queue, f"{old_date}-old.md", f"{old_date} 10:00:00",
                     title_en="Old Article", quality_score=0.9)
-    # New article - should be included
-    _insert_article(queue, "2026-06-04-new.md", "2026-06-04 10:00:00",
+    # New article (completed after last digest) - should be included
+    _insert_article(queue, f"{new_date}-new.md", f"{new_date} 10:00:00",
                     title_en="New Article", quality_score=0.7)
     queue.close()
 
@@ -161,11 +167,16 @@ def test_compatible_with_json(tmp_env, capsys):
     db_path = tmp_env["db"]
     state_path = tmp_env["state"]
 
+    from datetime import date as _date, timedelta as _td
+    today = _date.today()
+    yesterday = (today - _td(days=1)).strftime("%Y-%m-%d 08:00:00")
+    today_str = today.isoformat()
+
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps({"last_digest_ts": "2026-06-01 08:00:00"}))
+    state_path.write_text(json.dumps({"last_digest_ts": yesterday}))
 
     queue = TaskQueue(str(db_path))
-    _insert_article(queue, "2026-06-03-a.md", "2026-06-03 10:00:00",
+    _insert_article(queue, f"{today_str}-a.md", f"{today_str} 10:00:00",
                     title_en="JSON Article", quality_score=0.75)
     queue.close()
 

@@ -236,17 +236,39 @@ def _row_to_article(row) -> dict:
     }
 
 
-def _pub_date_filter(max_days_old: int) -> str:
-    """SQL fragment: exclude articles whose RSS filename date is too old.
+def _strip_internal_fields(articles: list[dict]) -> list[dict]:
+    """Remove non-JSON-serializable internal fields before output.
 
-    Extracts date from filepath like '.../2026-05-07-article.md' and filters
-    to max_days_old. Uses SQLite date() for comparison.
+    _pub_date is a date object used for Python-side sorting.
+    _curation_rank is an int used for ordering.
+    These must be stripped before json.dumps().
     """
-    # The filepath basename starts with YYYY-MM-DD for RSS articles.
-    # Use substr to extract and compare.
+    cleaned = []
+    for art in articles:
+        clean = {k: v for k, v in art.items() if not k.startswith("_")}
+        cleaned.append(clean)
+    return cleaned
+
+def _pub_date_filter(max_days_old: int) -> str:
+    """SQL fragment: exclude articles whose filename date is too old.
+
+    Extracts the YYYY-MM-DD prefix from the filepath basename (everything
+    after the last '/') and filters to max_days_old.
+
+    If the date parsing fails (non-standard filename), the row is KEPT
+    (defensive — don't exclude what we can't parse).
+    """
+    # SQLite basename idiom: replace(filepath, rtrim(filepath, replace(filepath, '/', '')), '')
+    # This strips everything before the last '/', leaving just the filename.
+    # The filename starts with YYYY-MM-DD for all RSS articles.
+    basename = (
+        "replace(t.filepath, rtrim(t.filepath, replace(t.filepath, '/', '')), '')"
+    )
     return (
-        f"date(substr(t.filepath, instr(t.filepath, 'raw/rss/') + 8, 10)) "
-        f">= date('now', '-{max_days_old} days')"
+        f"COALESCE("
+        f"  date(substr({basename}, 1, 10)), "
+        f"  date('now')"  # fallback: keep rows we can't parse
+        f") >= date('now', '-{max_days_old} days')"
     )
 
 
@@ -918,7 +940,7 @@ def main():
                 articles = candidates[: args.top]
 
             if args.json:
-                print(json.dumps(articles, ensure_ascii=False, indent=2))
+                print(json.dumps(_strip_internal_fields(articles), ensure_ascii=False, indent=2))
             else:
                 print(_format_digest(articles, subtitle=f"最近 {days} 天",
                                      degraded=degraded,
@@ -947,7 +969,7 @@ def main():
                 articles = candidates[: args.top]
 
             if args.json:
-                print(json.dumps(articles, ensure_ascii=False, indent=2))
+                print(json.dumps(_strip_internal_fields(articles), ensure_ascii=False, indent=2))
             else:
                 if not articles:
                     print(
@@ -983,7 +1005,7 @@ def main():
             articles = candidates[: args.top]
 
         if args.json:
-            print(json.dumps(articles, ensure_ascii=False, indent=2))
+            print(json.dumps(_strip_internal_fields(articles), ensure_ascii=False, indent=2))
         else:
             print(
                 _format_digest(articles, subtitle=f"最近 {args.days} 天",
