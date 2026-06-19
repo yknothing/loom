@@ -49,13 +49,15 @@ conn.close()
 
 probe_mimo() {
     python3 -c "
-import urllib.request, json, pathlib, time
+import sys, os
+sys.path.insert(0, os.path.join('$LOOM_ROOT', 'scripts'))
+from ingest.providers import resolve_api_key
+key = resolve_api_key('xiaomimimo:default') or ''
+if not key:
+    print('FAIL no API key')
+    exit(1)
 
-auth_path = pathlib.Path.home() / '.openclaw/agents/leader/agent/auth-profiles.json'
-with open(auth_path) as f:
-    auth = json.load(f)
-key = auth.get('profiles', {}).get('xiaomimimo:default', {}).get('key', '')
-
+import urllib.request, time
 url = 'https://token-plan-sgp.xiaomimimo.com/v1/models'
 req = urllib.request.Request(url)
 req.add_header('Content-Type', 'application/json')
@@ -83,21 +85,21 @@ run_batch() {
     local count
     count=$(check_pending)
     local batch=$((count < MAX_BATCH ? count : MAX_BATCH))
-    
+
     if [ "$batch" -le 0 ]; then
         echo "✅ No pending tasks!" | tee -a "$LOG"
         exit 0
     fi
-    
+
     echo "📦 Running $batch articles with $prov ($(date +%H:%M:%S))" | tee -a "$LOG"
-    
+
     python3 -u -m scripts.ingest.parallel_runner \
         --provider "$prov" \
         --delay "$DELAY" \
         --max-retries "$MAX_RETRIES" \
         --max "$batch" \
         2>&1 | tee -a "$LOG"
-    
+
     return $?
 }
 
@@ -108,20 +110,20 @@ while true; do
         echo "✅ All tasks complete!" | tee -a "$LOG"
         break
     fi
-    
+
     echo "" | tee -a "$LOG"
     echo "⏳ $pending pending | Probing Mimo... ($(date +%H:%M:%S))" | tee -a "$LOG"
-    
+
     result=$(probe_mimo)
     echo "  Mimo probe: $result" | tee -a "$LOG"
-    
+
     if echo "$result" | grep -q "^OK"; then
         echo "  → Using Mimo" | tee -a "$LOG"
         run_batch "$DEFAULT_PROV"
         consecutive_failures=0
         continue
     fi
-    
+
     # Mimo unavailable — wait and retry (no fallback provider)
     consecutive_failures=$((consecutive_failures + 1))
     echo "🔴 Mimo probe failed ($consecutive_failures consecutive) — waiting 10min" | tee -a "$LOG"

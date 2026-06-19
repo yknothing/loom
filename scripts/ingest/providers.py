@@ -188,7 +188,10 @@ def resolve_api_key(profile: str) -> str:
             conn.close()
             if row:
                 profiles = json.loads(row[0]).get("profiles", {})
-                stored = profiles.get(f"{profile}:default", {})
+                # Try exact match first (e.g. xiaomimimo:default already has suffix)
+                stored = profiles.get(profile, {})
+                if not stored:
+                    stored = profiles.get(f"{profile}:default", {})
                 key = stored.get("key") or stored.get("api_key") or stored.get("apiKey")
                 if key:
                     return key
