@@ -113,17 +113,18 @@ def _insert_article(
 class TestRecencyDecay:
     """Verify _recency_weight produces mathematically correct values.
 
-    The half-life MUST be 30 days (changed from 180 on 2026-06-18).
-    If someone changes it back, these tests catch it immediately.
+    The half-life MUST be 7 days (changed from 30 on 2026-06-19).
+    Daily digests need aggressive recency; 30-day half-life lets week-old
+    articles dominate. 7 days = 0.5 at a week, ~0.25 at two weeks.
     """
 
-    def test_half_life_is_30_days(self):
-        """The default half-life parameter must be exactly 30."""
+    def test_half_life_is_7_days(self):
+        """The default half-life parameter must be exactly 7."""
         import inspect
         sig = inspect.signature(curator._recency_weight)
-        assert sig.parameters["half_life_days"].default == 30, (
-            "half_life_days default must be 30, not 180. "
-            "Changing this will surface stale articles in the digest."
+        assert sig.parameters["half_life_days"].default == 7, (
+            "half_life_days default must be 7 for daily digests. "
+            "Longer values surface stale articles."
         )
 
     def test_today_weight_is_1(self):
@@ -131,25 +132,25 @@ class TestRecencyDecay:
         w = curator._recency_weight(date.today())
         assert w == pytest.approx(1.0, abs=0.001)
 
-    def test_30_days_half(self):
-        """Article 30 days old has weight ≈ 0.5 (half-life definition)."""
-        old = date.today() - timedelta(days=30)
+    def test_7_days_half(self):
+        """Article 7 days old has weight ≈ 0.5 (half-life definition)."""
+        old = date.today() - timedelta(days=7)
         w = curator._recency_weight(old)
         assert w == pytest.approx(0.5, abs=0.02)
 
-    def test_60_days_quarter(self):
-        """Article 60 days old has weight ≈ 0.25."""
-        old = date.today() - timedelta(days=60)
+    def test_14_days_quarter(self):
+        """Article 14 days old has weight ≈ 0.25."""
+        old = date.today() - timedelta(days=14)
         w = curator._recency_weight(old)
         assert w == pytest.approx(0.25, abs=0.03)
 
-    def test_180_days_near_zero(self):
-        """Article 180 days old has weight ≈ 0.016 (effectively excluded)."""
-        old = date.today() - timedelta(days=180)
+    def test_30_days_near_zero(self):
+        """Article 30 days old has weight < 0.06 (effectively excluded)."""
+        old = date.today() - timedelta(days=30)
         w = curator._recency_weight(old)
-        assert w < 0.05, (
-            f"180-day-old article has weight {w:.3f}, expected < 0.05. "
-            "If half-life reverted to 180, this would be 0.5 — a regression."
+        assert w < 0.06, (
+            f"30-day-old article has weight {w:.3f}, expected < 0.06. "
+            "If half-life reverted to 30, this would be 0.5 — a regression."
         )
 
     def test_none_date_returns_1(self):
@@ -278,8 +279,8 @@ class TestFreshnessInvariant:
             "Today's article should be in the digest."
         )
 
-    def test_14_day_old_article_included_in_since_last(self, tmp_env):
-        """Article published 10 days ago should pass 14-day pub_date filter."""
+    def test_5_day_old_article_included_in_since_last(self, tmp_env):
+        """Article published 5 days ago should pass 7-day pub_date filter."""
         db = tmp_env["db"]
         state = tmp_env["state"]
 
@@ -287,18 +288,18 @@ class TestFreshnessInvariant:
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(json.dumps({"last_digest_ts": yesterday}))
 
-        ten_days_ago = (date.today() - timedelta(days=10)).isoformat()
+        five_days_ago = (date.today() - timedelta(days=5)).isoformat()
         _insert_article(
             db,
-            filepath=f"raw/rss/{ten_days_ago}-recent-enough.md",
+            filepath=f"raw/rss/{five_days_ago}-recent-enough.md",
             completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            title_en="Article From Ten Days Ago",
+            title_en="Article From Five Days Ago",
             quality_score=0.75,
         )
 
         articles = curator.get_curated_articles_since(yesterday, top_n=50)
         titles = [a["title"] for a in articles]
-        assert "Article From Ten Days Ago" in titles
+        assert "Article From Five Days Ago" in titles
 
 
 # ═══════════════════════════════════════════════════════════
@@ -424,7 +425,7 @@ class TestDigestFormat:
             )
 
     def test_source_attribution_present(self, sample_articles):
-        """Each entry must have '— 来源:' or '— 来源:' on the title line."""
+        """Each entry must have source attribution on the title line."""
         digest = curator._format_digest(sample_articles, subtitle="测试")
         lines = digest.split("\n")
 
@@ -432,8 +433,8 @@ class TestDigestFormat:
         assert len(entry_lines) == 3
 
         for line in entry_lines:
-            assert "来源:" in line or "来源:" in line, (
-                f"Missing source attribution in: {line[:60]}..."
+            assert "—" in line, (
+                f"Missing source attribution (—) in: {line[:60]}..."
             )
 
     def test_title_is_bold(self, sample_articles):
@@ -447,32 +448,33 @@ class TestDigestFormat:
             assert "**" in line[2:], f"Entry should have closing **: {line[:40]}"
 
     def test_curation_reason_present(self, sample_articles):
-        """Each entry must have 🎯 入选理由."""
+        """Each entry with a real reason must have 🎯."""
         digest = curator._format_digest(sample_articles, subtitle="测试")
-        reasons = digest.count("🎯 入选理由")
-        assert reasons == 3, f"Expected 3 curation reasons, got {reasons}"
+        # sample_articles have _curation_reason set, so 🎯 should appear
+        reasons = digest.count("🎯")
+        assert reasons == 3, f"Expected 3 🎯 lines, got {reasons}"
 
-    def test_insight_present(self, sample_articles):
-        """Each entry must have 💡 insight line."""
+    def test_no_redundant_emojis(self, sample_articles):
+        """New format must NOT have 💡/📝/🏷️ emoji soup."""
         digest = curator._format_digest(sample_articles, subtitle="测试")
-        insights = digest.count("💡")
-        assert insights == 3, f"Expected 3 insight lines, got {insights}"
+        assert "💡" not in digest, "Remove 💡 from digest format"
+        assert "📝" not in digest, "Remove 📝 from digest format"
+        assert "🏷️" not in digest, "Remove 🏷️ from digest format"
 
     def test_summary_present(self, sample_articles):
-        """Each entry must have 📝 summary line."""
+        """Each entry must have summary text (inline, no emoji prefix)."""
         digest = curator._format_digest(sample_articles, subtitle="测试")
-        summaries = digest.count("📝")
-        assert summaries == 3, f"Expected 3 summary lines, got {summaries}"
+        # Check that summary content appears
+        for art in sample_articles:
+            assert art["summary"][:50] in digest, (
+                f"Summary missing for {art['title'][:30]}"
+            )
 
-    def test_meta_line_has_date(self, sample_articles):
-        """Each entry must have a date in the meta line."""
+    def test_no_meta_line(self, sample_articles):
+        """New format must NOT have '分类:/日期:' metadata lines."""
         digest = curator._format_digest(sample_articles, subtitle="测试")
-        lines = digest.split("\n")
-
-        meta_lines = [l for l in lines if "分类:" in l and "日期:" in l]
-        assert len(meta_lines) == 3, (
-            f"Expected 3 meta lines with date, got {len(meta_lines)}"
-        )
+        assert "分类:" not in digest, "Remove 分类: metadata"
+        assert "日期:" not in digest, "Remove 日期: metadata"
 
     def test_empty_articles_message(self):
         """Empty article list produces friendly message."""

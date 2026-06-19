@@ -187,11 +187,10 @@ def _pub_date_from_filepath(filepath: str) -> Optional[date]:
     return None
 
 
-def _recency_weight(pub_date: Optional[date], half_life_days: int = 30) -> float:
-    """Exponential decay: 1.0 today, 0.5 at 30 days, ~0.25 at 60 days.
+def _recency_weight(pub_date: Optional[date], half_life_days: int = 7) -> float:
+    """Exponential decay: 1.0 today, 0.5 at 7 days, ~0.25 at 14 days.
 
-    Prevents old articles from dominating the coarse filter.
-    (2026-06-18: changed from 180→30 days half-life for daily/weekly digests.)
+    Prevents old articles from dominating the daily/weekly digest.
     """
     if pub_date is None:
         return 1.0
@@ -321,7 +320,7 @@ def get_curated_articles_since(
         WHERE t.status = 'done'
           AND r.quality_score >= ?
           AND t.completed_at > ?
-          AND {_pub_date_filter(14)}
+          AND {_pub_date_filter(7)}
         ORDER BY COALESCE(r.overall_score, r.quality_score) DESC
         LIMIT 50
     """, (min_quality, since_ts))
@@ -380,7 +379,7 @@ def get_curated_articles(
         WHERE t.status = 'done'
           AND r.quality_score >= ?
           AND t.completed_at >= ?
-          AND {_pub_date_filter(days * 2)}
+          AND {_pub_date_filter(days)}
         ORDER BY COALESCE(r.overall_score, r.quality_score) DESC
         LIMIT 50
     """, (min_quality, cutoff_str))
@@ -454,13 +453,10 @@ def _source_diversity(articles: list[dict]) -> dict:
 
 def _format_digest(articles: list[dict], subtitle: str,
                    degraded: bool = False, degrade_reason: str = "") -> str:
-    """Format a list of articles into a human-readable digest string.
+    """Format a list of articles into a concise digest string.
 
-    Args:
-        articles: Selected articles with optional _curation_rank and _curation_reason.
-        subtitle: Descriptive subtitle (e.g. "最近 7 天").
-        degraded: True if LLM curation was skipped and coarse filter was used.
-        degrade_reason: Human-readable reason for degradation.
+    Design: one entry = title + source + 2-3 sentence summary + curation reason.
+    No metadata soup, no redundant subtitle lines, no emoji noise.
     """
     if not articles:
         return "📭 暂无新文章。"
@@ -468,50 +464,29 @@ def _format_digest(articles: list[dict], subtitle: str,
     today_str = date.today().isoformat()
     lines = [f"🧠 **Cognitive Flywheel 洞见精选** ({today_str})", ""]
 
-    # ── Degradation banner (MUST be visible when LLM curation skipped) ──
     if degraded:
-        lines.append(
-            f"⚠️ **降级模式**: LLM 精选未执行"
-        )
-        if degrade_reason:
-            lines.append(f"   原因: {degrade_reason}")
-        lines.append("   以下为粗筛结果，来源多样性可能不足。")
+        lines.append(f"⚠️ **降级模式**: {degrade_reason or 'LLM 精选未执行'}")
         lines.append("")
 
-    lines.append(f"_{subtitle} | Top {len(articles)} | 按综合质量排序_")
-    lines.append("")
+    lines.append(f"_{subtitle} | Top {len(articles)}_")
 
     for i, art in enumerate(articles, 1):
         source = _resolve_source(art.get("filepath", ""))
-        source_attr = f" — 来源: {source}" if source else ""
+        source_attr = f" — {source}" if source else ""
+
+        # Summary: trim to 200 chars for conciseness
+        summary = art.get("summary", "")
+        if len(summary) > 200:
+            summary = summary[:200] + "…"
+
         lines.append("")
         lines.append(f"**{i}. {art['title']}**{source_attr}")
-        if art.get("title_zh") and art["title_zh"] != art["title"]:
-            lines.append(f"   _{art['title_zh']}_")
-
-        insights = art.get("key_insights", [])
-        if insights:
-            lines.append(f"   💡 {insights[0]}")
-
-        summary = art.get("summary", "")
         if summary:
-            if len(summary) > 400:
-                summary = summary[:400] + "…"
-            lines.append(f"   📝 {summary}")
+            lines.append(f"{summary}")
 
-        # LLM curation reason (if available from llm_curate step)
         reason = art.get("_curation_reason", "")
-        if reason:
-            lines.append(f"   🎯 入选理由: {reason}")
-
-        meta = [
-            f"分类: {art.get('category', '?')}",
-            f"日期: {art.get('pub_date', '?')}",
-        ]
-        if art.get("tags"):
-            meta.append(f"🏷️ {', '.join(art['tags'][:4])}")
-        lines.append(f"   {' | '.join(meta)}")
-        lines.append("")
+        if reason and reason != "补充入选" and reason != "自动入选（候选不足）":
+            lines.append(f"🎯 {reason}")
 
     return "\n".join(lines)
 
@@ -535,9 +510,10 @@ Output strictly as JSON, no markdown fences, no extra text."""
 def _build_curation_prompt(candidates: list[dict], top_n: int) -> str:
     """Build a structured prompt for LLM curation with 5-dim scores."""
     lines = [
-        f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的 {top_n} 篇。",
+        f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的文章，最多 {top_n} 篇。",
+        "如果高质量文章不足 {top_n} 篇，可以少选。宁缺毋滥，不要凑数。",
         "考虑因素：洞察深度、主题多样性、来源多样性。",
-        "返回排序列表，每篇附入选理由。",
+        "每篇附入选理由（一句话，说明核心价值）。",
         "",
         "--- 候选文章 ---",
         "",

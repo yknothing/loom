@@ -84,12 +84,15 @@ def test_state_file_updated(tmp_env, capsys):
     db_path = tmp_env["db"]
     state_path = tmp_env["state"]
 
+    from datetime import date as _date
+    today_str = _date.today().isoformat()
+
     # Create initial state file
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps({"last_digest_ts": "2026-06-01 08:00:00"}))
 
     queue = TaskQueue(str(db_path))
-    _insert_article(queue, "2026-06-05-article.md", "2026-06-05 10:00:00",
+    _insert_article(queue, f"{today_str}-article.md", "2026-06-05 10:00:00",
                     title_en="New Article", quality_score=0.8)
     queue.close()
 
