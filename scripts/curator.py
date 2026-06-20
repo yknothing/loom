@@ -251,8 +251,10 @@ def _strip_internal_fields(articles: list[dict]) -> list[dict]:
 def _pub_date_filter(max_days_old: int) -> str:
     """SQL fragment: exclude articles whose filename date is too old.
 
-    Extracts the YYYY-MM-DD prefix from the filepath basename (everything
-    after the last '/') and filters to max_days_old.
+    Uses a generous window (max_days_old + 4) to tolerate RSS fetch lag
+    and ingest delays. The recency_weight (7-day half-life) handles ranking
+    within the window, so a wider hard cutoff doesn't surface stale content —
+    it just prevents empty digests when ingest is a few days behind.
 
     If the date parsing fails (non-standard filename), the row is KEPT
     (defensive — don't exclude what we can't parse).
@@ -263,11 +265,12 @@ def _pub_date_filter(max_days_old: int) -> str:
     basename = (
         "replace(t.filepath, rtrim(t.filepath, replace(t.filepath, '/', '')), '')"
     )
+    padded = max_days_old + 4
     return (
         f"COALESCE("
         f"  date(substr({basename}, 1, 10)), "
         f"  date('now')"  # fallback: keep rows we can't parse
-        f") >= date('now', '-{max_days_old} days')"
+        f") >= date('now', '-{padded} days')"
     )
 
 

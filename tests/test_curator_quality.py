@@ -174,7 +174,8 @@ class TestPubDateFilter:
         """The filter must produce a SQL string with date() comparison."""
         sql = curator._pub_date_filter(14)
         assert "date(" in sql
-        assert "-14 days" in sql
+        # Uses padded window (days + 4) for ingest lag tolerance
+        assert "-18 days" in sql
         assert "filepath" in sql
 
     def test_sql_executes_without_error(self, tmp_env):
