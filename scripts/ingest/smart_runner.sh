@@ -9,7 +9,9 @@
 #   - After: probe FAIL → warn + proceed → worker retry handles transient errors
 #   - Post-batch circuit breaker: >50% failure rate → switch provider or cooldown
 
-set -euo pipefail
+set -uo pipefail
+# Note: intentionally NOT using set -e. We need to capture parallel_runner exit
+codes and handle failures gracefully, not abort the entire runner.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOOM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -42,6 +44,7 @@ print(d.get('providers', {}).get('default', 'mimo'))
 FAIL_THRESHOLD=0.5    # >50% failure rate triggers evaluation
 MIN_FAILURES=3        # need at least 3 failures for statistical significance
 COOLDOWN_SEC=300      # cooldown when both providers are failing
+MAX_COOLDOWNS=3       # max consecutive cooldowns before giving up
 
 echo "🧠 Smart Ingest Runner started at $(date)" | tee -a "$LOG"
 
@@ -103,19 +106,25 @@ run_batch() {
 
     echo "📦 Running $batch articles with $prov ($(date +%H:%M:%S))" | tee -a "$LOG"
 
-    # Capture output to parse Done/Failed counts
-    local output
-    output=$(python3 -u -m scripts.ingest.parallel_runner \
+    # Capture output to a temp file (avoids pipefail issues with command substitution)
+    # parallel_runner may exit non-zero on partial failures — we still need counts
+    local tmp_out
+    tmp_out=$(mktemp)
+    python3 -u -m scripts.ingest.parallel_runner \
         --provider "$prov" \
         --delay "$DELAY" \
         --max-retries "$MAX_RETRIES" \
         --max "$batch" \
-        2>&1 | tee -a "$LOG")
+        2>&1 | tee -a "$LOG" > "$tmp_out" || true
+    output=$(cat "$tmp_out")
+    rm -f "$tmp_out"
 
     # Parse "🏁 Done: X | Failed: Y | ..." from parallel_runner output
+    # NOTE: Anchored to '🏁 Done:' to avoid matching article content containing
+    # the word 'Done' (ADR-002: probe false negative fix review)
     local done_count failed_count
-    done_count=$(echo "$output" | grep -oE 'Done: [0-9]+' | grep -oE '[0-9]+' || echo "0")
-    failed_count=$(echo "$output" | grep -oE 'Failed: [0-9]+' | grep -oE '[0-9]+' || echo "0")
+    done_count=$(echo "$output" | grep -oE '🏁 Done: [0-9]+' | grep -oE '[0-9]+' || echo "0")
+    failed_count=$(echo "$output" | grep -oE 'Failed: [0-9]+' | tail -1 | grep -oE '[0-9]+' || echo "0")
 
     echo "$done_count $failed_count"
 }
@@ -123,6 +132,7 @@ run_batch() {
 # ── Main loop ────────────────────────────────────────────────
 provider="$DEFAULT_PROV"
 provider_switched=false
+cooldown_count=0
 
 while true; do
     pending=$(check_pending)
@@ -165,7 +175,12 @@ while true; do
                 fi
                 provider_switched=true
             else
-                echo "  → Both providers failing — cooldown ${COOLDOWN_SEC}s" | tee -a "$LOG"
+                cooldown_count=$((cooldown_count + 1))
+                if [ "$cooldown_count" -ge "$MAX_COOLDOWNS" ]; then
+                    echo "  🚫 Both providers failed ${MAX_COOLDOWNS}× cooldowns — giving up. Remaining tasks in DLQ." | tee -a "$LOG"
+                    exit 1
+                fi
+                echo "  → Both providers failing — cooldown ${COOLDOWN_SEC}s (${cooldown_count}/${MAX_COOLDOWNS})" | tee -a "$LOG"
                 sleep "$COOLDOWN_SEC"
                 # Reset to default provider after cooldown
                 provider="$DEFAULT_PROV"
@@ -175,11 +190,13 @@ while true; do
             # Acceptable failure rate, reset to default provider
             provider="$DEFAULT_PROV"
             provider_switched=false
+            cooldown_count=0
         fi
     else
         # Low failures or small batch, reset to default provider
         provider="$DEFAULT_PROV"
         provider_switched=false
+        cooldown_count=0
     fi
 
     # Brief pause between batches (rate limiting courtesy)
