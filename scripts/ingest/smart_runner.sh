@@ -1,7 +1,13 @@
 #!/bin/bash
 # smart_runner.sh — Ingest runner
-# Strategy: Mimo V2.5 Pro only (Bruce's rule)
-# Uses system HTTPS_PROXY for Mimo SGP connectivity
+# Strategy: Mimo V2.5 Pro primary (Bruce's rule)
+# Probe: advisory only (non-blocking) — logs health signal, never gates ingest
+# Circuit breaker: based on actual batch success rate, not synthetic probe
+#
+# Design history (ADR-002):
+#   - Before: probe FAIL → sleep 600s → pipeline blocked (27% false negative)
+#   - After: probe FAIL → warn + proceed → worker retry handles transient errors
+#   - Post-batch circuit breaker: >50% failure rate → switch provider or cooldown
 
 set -euo pipefail
 
@@ -9,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOOM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$LOOM_ROOT"
 
-# Resolve DB path from config/loom.yml (same as full-pipeline.sh)
+# ── Config from loom.yml ─────────────────────────────────────
 DB=$(python3 -c "
 import yaml, sys
 p = '$LOOM_ROOT/config/loom.yml'
@@ -24,15 +30,18 @@ MAX_BATCH=200
 DELAY=5
 MAX_RETRIES=5
 
-# Resolve default provider from config/loom.yml (strategy pattern — not hardcoded)
 DEFAULT_PROV=$(python3 -c "
 import yaml
 p = '$LOOM_ROOT/config/loom.yml'
 d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
 print(d.get('providers', {}).get('default', 'mimo'))
 " 2>/dev/null || echo "mimo")
-consecutive_failures=0
-MAX_CONSECUTIVE=3
+
+# ── Circuit breaker parameters ───────────────────────────────
+# Switch provider when batch failure rate exceeds threshold
+FAIL_THRESHOLD=0.5    # >50% failure rate triggers evaluation
+MIN_FAILURES=3        # need at least 3 failures for statistical significance
+COOLDOWN_SEC=300      # cooldown when both providers are failing
 
 echo "🧠 Smart Ingest Runner started at $(date)" | tee -a "$LOG"
 
@@ -80,6 +89,7 @@ except Exception as e:
 " 2>&1
 }
 
+# run_batch: execute one ingest batch and return "done failed" counts
 run_batch() {
     local prov="$1"
     local count
@@ -87,23 +97,33 @@ run_batch() {
     local batch=$((count < MAX_BATCH ? count : MAX_BATCH))
 
     if [ "$batch" -le 0 ]; then
-        echo "✅ No pending tasks!" | tee -a "$LOG"
-        exit 0
+        echo "0 0"
+        return 0
     fi
 
     echo "📦 Running $batch articles with $prov ($(date +%H:%M:%S))" | tee -a "$LOG"
 
-    python3 -u -m scripts.ingest.parallel_runner \
+    # Capture output to parse Done/Failed counts
+    local output
+    output=$(python3 -u -m scripts.ingest.parallel_runner \
         --provider "$prov" \
         --delay "$DELAY" \
         --max-retries "$MAX_RETRIES" \
         --max "$batch" \
-        2>&1 | tee -a "$LOG"
+        2>&1 | tee -a "$LOG")
 
-    return $?
+    # Parse "🏁 Done: X | Failed: Y | ..." from parallel_runner output
+    local done_count failed_count
+    done_count=$(echo "$output" | grep -oE 'Done: [0-9]+' | grep -oE '[0-9]+' || echo "0")
+    failed_count=$(echo "$output" | grep -oE 'Failed: [0-9]+' | grep -oE '[0-9]+' || echo "0")
+
+    echo "$done_count $failed_count"
 }
 
-# Main loop
+# ── Main loop ────────────────────────────────────────────────
+provider="$DEFAULT_PROV"
+provider_switched=false
+
 while true; do
     pending=$(check_pending)
     if [ "$pending" -le 0 ]; then
@@ -112,22 +132,60 @@ while true; do
     fi
 
     echo "" | tee -a "$LOG"
-    echo "⏳ $pending pending | Probing Mimo... ($(date +%H:%M:%S))" | tee -a "$LOG"
+    echo "⏳ $pending pending | Provider: $provider ($(date +%H:%M:%S))" | tee -a "$LOG"
 
+    # Advisory probe (non-blocking) — logs health signal only
     result=$(probe_mimo)
-    echo "  Mimo probe: $result" | tee -a "$LOG"
-
-    if echo "$result" | grep -q "^OK"; then
-        echo "  → Using Mimo" | tee -a "$LOG"
-        run_batch "$DEFAULT_PROV"
-        consecutive_failures=0
-        continue
+    echo "  Health probe: $result" | tee -a "$LOG"
+    if echo "$result" | grep -q "^FAIL"; then
+        echo "  ⚠️  Probe failed (advisory) — proceeding with ingest, worker retries will handle transient errors" | tee -a "$LOG"
     fi
 
-    # Mimo unavailable — wait and retry (no fallback provider)
-    consecutive_failures=$((consecutive_failures + 1))
-    echo "🔴 Mimo probe failed ($consecutive_failures consecutive) — waiting 10min" | tee -a "$LOG"
-    sleep 600
+    # Run batch regardless of probe result
+    read done_count failed_count <<< $(run_batch "$provider")
+
+    local_total=$((done_count + failed_count))
+    echo "  📊 Batch result: $done_count done, $failed_count failed (total: $local_total)" | tee -a "$LOG"
+
+    # Post-batch circuit breaker: evaluate actual failure rate
+    if [ "$local_total" -gt 0 ] && [ "$failed_count" -ge "$MIN_FAILURES" ]; then
+        fail_rate=$(python3 -c "print(f'{$failed_count / $local_total:.2f}')")
+        over_threshold=$(python3 -c "print(1 if $failed_count / $local_total > $FAIL_THRESHOLD else 0)")
+
+        if [ "$over_threshold" -eq 1 ]; then
+            echo "  🔴 Failure rate ${fail_rate} (>${FAIL_THRESHOLD}, ${failed_count}/${local_total}) — circuit breaker evaluating" | tee -a "$LOG"
+
+            if [ "$provider" = "$DEFAULT_PROV" ] && [ "$provider_switched" = false ]; then
+                echo "  → Switching to fallback provider for next batch" | tee -a "$LOG"
+                # Determine fallback from config (kimi for mimo, mimo for kimi)
+                if [ "$DEFAULT_PROV" = "mimo" ]; then
+                    provider="kimi"
+                else
+                    provider="mimo"
+                fi
+                provider_switched=true
+            else
+                echo "  → Both providers failing — cooldown ${COOLDOWN_SEC}s" | tee -a "$LOG"
+                sleep "$COOLDOWN_SEC"
+                # Reset to default provider after cooldown
+                provider="$DEFAULT_PROV"
+                provider_switched=false
+            fi
+        else
+            # Acceptable failure rate, reset to default provider
+            provider="$DEFAULT_PROV"
+            provider_switched=false
+        fi
+    else
+        # Low failures or small batch, reset to default provider
+        provider="$DEFAULT_PROV"
+        provider_switched=false
+    fi
+
+    # Brief pause between batches (rate limiting courtesy)
+    if [ "$pending" -gt 0 ]; then
+        sleep 2
+    fi
 done
 
 echo "🏁 Smart Runner finished at $(date)" | tee -a "$LOG"

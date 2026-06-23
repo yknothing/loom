@@ -223,17 +223,22 @@ since_ts = load_digest_state()
 if since_ts:
     from curator import get_curated_articles_since
     articles = get_curated_articles_since(since_ts, top_n=50)
+    degraded = False
+    degrade_reason = ''
     if len(articles) > 10:
         from curator import llm_curate, CuratorError
         try:
             articles = llm_curate(articles, top_n=10)
-        except CuratorError:
+        except CuratorError as e:
+            degraded = True
+            degrade_reason = str(e)
             articles = articles[:10]
     else:
         articles = articles[:10]
     if articles:
         from curator import _format_digest
-        digest = _format_digest(articles, subtitle=f'增量精选 (since {since_ts})')
+        digest = _format_digest(articles, subtitle=f'增量精选 (since {since_ts})',
+                               degraded=degraded, degrade_reason=degrade_reason)
         save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     else:
         digest = f'📭 今日无新内容入库。(上次 digest: {since_ts})\\n\\n可能原因：RSS 抓取失败或 ingest 未完成。'
@@ -241,17 +246,22 @@ if since_ts:
 else:
     # First-ever run: use 1-day window
     articles = get_curated_articles(days=1, top_n=50)
+    degraded = False
+    degrade_reason = ''
     if len(articles) > 10:
         from curator import llm_curate, CuratorError
         try:
             articles = llm_curate(articles, top_n=10)
-        except CuratorError:
+        except CuratorError as e:
+            degraded = True
+            degrade_reason = str(e)
             articles = articles[:10]
     else:
         articles = articles[:10]
     if articles:
         from curator import _format_digest
-        digest = _format_digest(articles, subtitle='最近 1 天')
+        digest = _format_digest(articles, subtitle='最近 1 天',
+                               degraded=degraded, degrade_reason=degrade_reason)
         save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     else:
         digest = '📭 暂无文章入库。'

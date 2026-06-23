@@ -212,9 +212,21 @@ PROBE_RESULT=$(python3 "$SCRIPT_DIR/ingest/probe.py" mimo 2>&1)
 if echo "$PROBE_RESULT" | grep -q "^OK"; then
     pass "Mimo: $PROBE_RESULT"
 else
-    fail "Mimo: $PROBE_RESULT"
+    # Probe is advisory (ADR-002) — failure is a warning, not a blocker
+    warn "Mimo probe: $PROBE_RESULT (advisory per ADR-002)"
 fi
 echo ""
+
+# 4b. Probe advisory mode (ADR-002) — semantic check
+if [ -x "$SCRIPT_DIR/test_probe_advisory.sh" ]; then
+    echo "── ADR-002: Probe Advisory Tests ──"
+    if bash "$SCRIPT_DIR/test_probe_advisory.sh" >/dev/null 2>&1; then
+        pass "ADR-002 probe advisory tests passed"
+    else
+        fail "ADR-002 probe advisory tests FAILED"
+    fi
+    echo ""
+fi
 
 # 5. API key availability (new — verifies auth path for all modules)
 echo "── Auth ──"
