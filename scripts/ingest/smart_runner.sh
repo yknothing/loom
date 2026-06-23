@@ -124,33 +124,10 @@ while true; do
         continue
     fi
 
-    # Mimo unavailable — exponential backoff retry, then fallback
+    # Mimo unavailable — wait and retry (no fallback provider)
     consecutive_failures=$((consecutive_failures + 1))
-    if [ "$consecutive_failures" -ge 3 ]; then
-        echo "🔴 Mimo probe failed $consecutive_failures times — trying fallback provider" | tee -a "$LOG"
-        # Fallback: try Kimi (escape hatch per Bruce's rule)
-        echo "  → Fallback to kimi ($(date +%H:%M:%S))" | tee -a "$LOG"
-        python3 -c "
-import sys, os
-sys.path.insert(0, os.path.join('$LOOM_ROOT', 'scripts'))
-from ingest.providers import resolve_api_key
-k = resolve_api_key('kimi:default') or resolve_api_key('kimi') or ''
-print('FOUND' if k else 'MISSING')
-" 2>&1 | grep -q "FOUND"
-        if [ $? -eq 0 ]; then
-            run_batch "kimi"
-            consecutive_failures=0
-            continue
-        else
-            echo "  ⚠️ Fallback provider (kimi) not available — will retry Mimo" | tee -a "$LOG"
-        fi
-        # After fallback also fails, reset counter and try Mimo again with longer wait
-        consecutive_failures=0
-    fi
-    # Exponential backoff: 30s, 60s, 120s
-    wait_time=$((30 * (2 ** (consecutive_failures - 1))))
-    echo "🔴 Mimo probe failed ($consecutive_failures consecutive) — waiting ${wait_time}s" | tee -a "$LOG"
-    sleep "$wait_time"
+    echo "🔴 Mimo probe failed ($consecutive_failures consecutive) — waiting 10min" | tee -a "$LOG"
+    sleep 600
 done
 
 echo "🏁 Smart Runner finished at $(date)" | tee -a "$LOG"
