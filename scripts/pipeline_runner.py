@@ -229,11 +229,13 @@ def step_ingest(pending: int) -> dict:
         _checkpoint("ingest", "failed", error="smart_runner.sh not found")
         return {"done": 0, "failed": 0, "remaining": pending}
 
+    ingest_rc = -1
+    error_msg = None
     try:
         result = subprocess.run(
             ["bash", str(smart_runner)],
             cwd=str(LOOM_ROOT),
-            capture_output=True, text=True,
+            capture_output=True, text=True, errors="replace",
             timeout=3600,  # 1 hour max
         )
         for line in result.stdout.splitlines():
@@ -244,18 +246,17 @@ def step_ingest(pending: int) -> dict:
         ingest_rc = result.returncode
     except subprocess.TimeoutExpired:
         _log("  ⚠️  Ingest timed out (1h limit) — killing subprocess")
-        _checkpoint("ingest", "failed", error="timeout")
-        return {"done": 0, "failed": 0, "remaining": pending}
+        error_msg = "timeout"
     except Exception as e:
         _log(f"  ❌ Ingest subprocess error: {e}")
-        _checkpoint("ingest", "failed", error=str(e)[:200])
-        return {"done": 0, "failed": 0, "remaining": pending}
+        error_msg = str(e)[:200]
 
+    # Always compute stats from DB state (subprocess may have succeeded
+    # even if stdout capture failed)
     after_done = _count_status("done")
     after_failed = _count_status("failed")
     new_done = after_done - before_done
     new_failed = after_failed - before_failed
-    remaining = _count_status("pending") + _count_status("running")
 
     # Recover any orphaned running tasks after ingest
     _reset_stuck_tasks()
@@ -266,7 +267,15 @@ def step_ingest(pending: int) -> dict:
 
     stats = {"done": new_done, "failed": new_failed, "remaining": remaining}
 
-    if ingest_rc != 0:
+    if new_done > 0 and remaining == 0:
+        _log("  ✅ Ingest complete")
+        _checkpoint("ingest", "completed", metadata=stats)
+    elif error_msg:
+        _log(f"  ⚠️  Ingest had issues ({error_msg})")
+        _checkpoint("ingest", "completed",
+                     error=f"{error_msg}, partial={new_done}/{new_done+remaining}",
+                     metadata=stats)
+    elif ingest_rc != 0:
         _log(f"  ⚠️  Ingest had issues (rc={ingest_rc})")
         _checkpoint("ingest", "completed",
                      error=f"rc={ingest_rc}, partial={new_done}/{new_done+remaining}",
