@@ -113,11 +113,13 @@ if [ -f "$DIGEST_FILE" ]; then
     fi
 
     # ── Semantic check 2: Source diversity ──
-    SOURCE_COUNT=$(grep -c "来源:" "$DIGEST_FILE" 2>/dev/null || echo "0")
-    if [ "$SOURCE_COUNT" -ge 3 ]; then
-        # Count unique sources (macOS-compatible: no -P flag)
-        UNIQUE_SOURCES=$(grep "来源:" "$DIGEST_FILE" 2>/dev/null | sed 's/.*来源: //' | sed 's/ *$//' | sort -u | wc -l | tr -d ' ')
-        if [ "$UNIQUE_SOURCES" -ge 3 ]; then
+    # Sources are in format "— Source Name" after title
+    SOURCE_COUNT=$(grep -cE '^\*\*[0-9]+\.' "$DIGEST_FILE" 2>/dev/null || echo "0")
+    SOURCE_COUNT=$(echo "$SOURCE_COUNT" | tr -d ' \n')
+    if [ "$SOURCE_COUNT" -ge 3 ] 2>/dev/null; then
+        # Count unique sources from "— Source Name" pattern
+        UNIQUE_SOURCES=$(grep -oE '— [A-Za-z][^,]+' "$DIGEST_FILE" 2>/dev/null | sed 's/^— //' | sed 's/ *$//' | sort -u | wc -l | tr -d ' ')
+        if [ "$UNIQUE_SOURCES" -ge 3 ] 2>/dev/null; then
             pass "Source diversity: $UNIQUE_SOURCES unique sources / $SOURCE_COUNT articles"
         else
             warn "Source diversity: only $UNIQUE_SOURCES unique sources in $SOURCE_COUNT articles (may indicate single-source dominance)"
