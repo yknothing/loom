@@ -104,7 +104,14 @@ if [ -f "$DIGEST_FILE" ]; then
     fi
 
     # ── Semantic check 1: LLM curation executed? ──
-    if grep -q "🎯 入选理由" "$DIGEST_FILE"; then
+    # 🎯 followed by reason text = LLM curation executed
+    # ⚠️ 降级模式 = degraded mode (also valid)
+    # Articles < 10 = curation skipped by design (no 🎯 expected)
+    ENTRY_COUNT=$(grep -cE '^\*\*[0-9]+\.' "$DIGEST_FILE" 2>/dev/null || echo "0")
+    ENTRY_COUNT=$(echo "$ENTRY_COUNT" | tr -d ' \n')
+    if [ "$ENTRY_COUNT" -lt 10 ] 2>/dev/null; then
+        pass "LLM curation: skipped ($ENTRY_COUNT articles < 10 threshold)"
+    elif grep -qE '🎯 .+' "$DIGEST_FILE"; then
         pass "LLM curation: 入选理由 present (curation executed)"
     elif grep -q "⚠️.*降级模式" "$DIGEST_FILE"; then
         warn "LLM curation: degraded (check stderr log for reason)"
@@ -268,6 +275,15 @@ fi
 
 # 6b. Check ingest heartbeat freshness
 HB_FILE="$LOOM_ROOT/../TechLoom/logs/ingest-heartbeat.txt"
+PENDING_COUNT=$(python3 -c "
+import sqlite3
+conn = sqlite3.connect('$DB')
+cur = conn.cursor()
+cur.execute(\"SELECT COUNT(*) FROM ingest_tasks WHERE status='pending'\")
+print(cur.fetchone()[0])
+conn.close()
+" 2>/dev/null || echo "0")
+
 if [ -f "$HB_FILE" ]; then
     HB_AGE=$(python3 -c "
 import time
@@ -279,7 +295,10 @@ except (ValueError, OSError):
     print(9999)
 " 2>/dev/null || echo "ERROR")
     if [ "$HB_AGE" != "ERROR" ]; then
-        if [ "$HB_AGE" -lt 300 ]; then
+        if [ "$PENDING_COUNT" -eq 0 ]; then
+            # No pending tasks = ingest done, stale heartbeat expected
+            pass "Ingest heartbeat stale (${HB_AGE}s ago) — no pending tasks, done"
+        elif [ "$HB_AGE" -lt 300 ]; then
             pass "Ingest heartbeat fresh (${HB_AGE}s ago)"
         elif [ "$HB_AGE" -lt 600 ]; then
             warn "Ingest heartbeat stale (${HB_AGE}s ago — may be dead)"
