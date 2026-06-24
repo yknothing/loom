@@ -4,15 +4,43 @@ parallel_runner.py — Multi-worker ingest runner (optional).
 
 ⚠️  DEFAULT: workers=1 (serial). Increase only when rate limits allow.
 Each worker claims one task at a time from the shared SQLite queue.
+
+ADR-003: PID file + heartbeat for watchdog monitoring.
 """
 
 import argparse
 import json
+import os
+import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from threading import Lock
+
+# ── PID file & heartbeat ─────────────────────────────────────
+PID_FILE = None
+HEARTBEAT_FILE = None
+_shutdown_requested = False
+
+
+def _handle_signal(signum, frame):
+    global _shutdown_requested
+    name = signal.Signals(signum).name
+    print(f"\n⚠️  Received {name} — finishing current task then exiting...", flush=True)
+    _shutdown_requested = True
+
+
+signal.signal(signal.SIGTERM, _handle_signal)
+signal.signal(signal.SIGINT, _handle_signal)
+
+
+def _write_heartbeat():
+    """Update heartbeat timestamp for watchdog."""
+    if HEARTBEAT_FILE:
+        HEARTBEAT_FILE.write_text(
+            f"{time.time()}\npid={os.getpid()}\n"
+        )
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -115,7 +143,23 @@ def main():
     parser.add_argument("--provider", default="mimo",
                         choices=["mimo", "kimi", "deepseek"],
                         help="LLM provider (default: mimo)")
+    parser.add_argument("--pid-file", default=None,
+                        help="PID file path for watchdog monitoring")
+    parser.add_argument("--heartbeat-file", default=None,
+                        help="Heartbeat file path for watchdog monitoring")
     args = parser.parse_args()
+
+    # ── PID file & heartbeat setup (ADR-003) ──
+    global PID_FILE, HEARTBEAT_FILE
+    if args.pid_file:
+        PID_FILE = Path(args.pid_file)
+        PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PID_FILE.write_text(str(os.getpid()))
+        print(f"📝 PID file: {PID_FILE}")
+    if args.heartbeat_file:
+        HEARTBEAT_FILE = Path(args.heartbeat_file)
+        HEARTBEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _write_heartbeat()
 
     # Set defaults per provider
     if args.provider == "kimi":
@@ -151,7 +195,12 @@ def main():
         from ingest.rate_limiter import RateLimiter
         rate_limiter = RateLimiter(rpm=args.rpm, tpm=10_000_000)
 
+        last_heartbeat = time.time()
         for i in range(max_articles):
+            if _shutdown_requested:
+                print("\n⚠️  Shutdown requested — stopping after current batch", flush=True)
+                break
+
             rate_limiter.acquire_sync(estimated_tokens=2000)
             result = work_one_task(
                 args.base_url, args.model, args.timeout, args.max_retries,
@@ -176,6 +225,12 @@ def main():
 
             if args.delay > 0:
                 time.sleep(args.delay)
+
+            # Heartbeat every 30s
+            now = time.time()
+            if now - last_heartbeat > 30:
+                _write_heartbeat()
+                last_heartbeat = now
     else:
         # --- Parallel mode ---
         from ingest.rate_limiter import RateLimiter
@@ -197,7 +252,12 @@ def main():
                 futures[fut] = submitted
                 submitted += 1
 
+            last_heartbeat = time.time()
             while futures:
+                if _shutdown_requested:
+                    print("\n⚠️  Shutdown requested — stopping after current batch", flush=True)
+                    break
+
                 for fut in as_completed(futures):
                     try:
                         result = fut.result()
@@ -239,6 +299,12 @@ def main():
                 if done_count + fail_count >= max_articles:
                     break
 
+                # Heartbeat every 30s
+                now = time.time()
+                if now - last_heartbeat > 30:
+                    _write_heartbeat()
+                    last_heartbeat = now
+
     elapsed = time.time() - start_time
     rate = (done_count + fail_count) / (elapsed / 60) if elapsed > 60 else 0
     print(f"\n🏁 Done: {done_count} | Failed: {fail_count} | "
@@ -250,6 +316,11 @@ def main():
     from ingest.wiki_writer import rebuild_index
     rebuild_index()
     queue.close()
+
+    # Cleanup PID file
+    if PID_FILE and PID_FILE.exists():
+        PID_FILE.unlink(missing_ok=True)
+
     print("✅ Complete.")
 
 

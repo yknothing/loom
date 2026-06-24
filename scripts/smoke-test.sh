@@ -246,6 +246,86 @@ else
 fi
 echo ""
 
+# 6. Pipeline resilience (ADR-003)
+echo "── Resilience (ADR-003) ──"
+
+# 6a. Check for orphaned running tasks
+STUCK_NOW=$(python3 -c "
+import sqlite3
+conn = sqlite3.connect('$DB')
+cur = conn.cursor()
+cur.execute(\"SELECT COUNT(*) FROM ingest_tasks WHERE status='running'\")
+print(cur.fetchone()[0])
+conn.close()
+" 2>/dev/null || echo "ERROR")
+if [ "$STUCK_NOW" = "0" ]; then
+    pass "No orphaned running tasks"
+elif [ "$STUCK_NOW" != "ERROR" ]; then
+    fail "$STUCK_NOW orphaned running tasks (pipeline may have died mid-ingest)"
+fi
+
+# 6b. Check ingest heartbeat freshness
+HB_FILE="$LOOM_ROOT/../TechLoom/logs/ingest-heartbeat.txt"
+if [ -f "$HB_FILE" ]; then
+    HB_AGE=$(python3 -c "
+import time
+try:
+    with open('$HB_FILE') as f:
+        first = f.readline().strip()
+    print(int(time.time() - float(first)))
+except (ValueError, OSError):
+    print(9999)
+" 2>/dev/null || echo "ERROR")
+    if [ "$HB_AGE" != "ERROR" ]; then
+        if [ "$HB_AGE" -lt 300 ]; then
+            pass "Ingest heartbeat fresh (${HB_AGE}s ago)"
+        elif [ "$HB_AGE" -lt 600 ]; then
+            warn "Ingest heartbeat stale (${HB_AGE}s ago — may be dead)"
+        else
+            fail "Ingest heartbeat very stale (${HB_AGE}s ago — process likely dead)"
+        fi
+    fi
+else
+    # No heartbeat file is OK if no ingest is running
+    PID_FILE="$LOOM_ROOT/../TechLoom/logs/ingest.pid"
+    if [ -f "$PID_FILE" ]; then
+        PID=$(cat "$PID_FILE")
+        if ps -p "$PID" > /dev/null 2>&1; then
+            warn "Ingest running (PID $PID) but no heartbeat file"
+        else
+            warn "Stale PID file (PID $PID dead) — watchdog should clean up"
+        fi
+    fi
+fi
+
+# 6c. Check pipeline checkpoint freshness
+PIPELINE_AGE=$(python3 -c "
+import sqlite3
+conn = sqlite3.connect('$DB')
+cur = conn.cursor()
+cur.execute(\"SELECT completed_at FROM pipeline_state WHERE status='completed' ORDER BY completed_at DESC LIMIT 1\")
+row = cur.fetchone()
+if row and row[0]:
+    from datetime import datetime
+    dt = datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S')
+    age_h = (datetime.now() - dt).total_seconds() / 3600
+    print(f'{age_h:.1f}')
+else:
+    print('never')
+conn.close()
+" 2>/dev/null || echo "ERROR")
+if [ "$PIPELINE_AGE" != "ERROR" ] && [ "$PIPELINE_AGE" != "never" ]; then
+    AGE_NUM=$(echo "$PIPELINE_AGE" | cut -d. -f1)
+    if [ "$AGE_NUM" -lt 24 ]; then
+        pass "Pipeline checkpoint fresh (${PIPELINE_AGE}h ago)"
+    else
+        warn "Pipeline checkpoint stale (${PIPELINE_AGE}h ago)"
+    fi
+else
+    warn "No pipeline checkpoint yet (first run?)"
+fi
+echo ""
+
 # Summary
 echo "──────────────────────────────"
 if [ "$FAILURES" -eq 0 ] && [ "$WARNINGS" -eq 0 ]; then

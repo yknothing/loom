@@ -11,7 +11,7 @@
 
 set -uo pipefail
 # Note: intentionally NOT using set -e. We need to capture parallel_runner exit
-codes and handle failures gracefully, not abort the entire runner.
+# codes and handle failures gracefully, not abort the entire runner.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOOM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -31,6 +31,8 @@ LOG="/tmp/ingest-smart.log"
 MAX_BATCH=200
 DELAY=5
 MAX_RETRIES=5
+PID_FILE="$LOG_DIR/ingest.pid"
+HEARTBEAT_FILE="$LOG_DIR/ingest-heartbeat.txt"
 
 DEFAULT_PROV=$(python3 -c "
 import yaml
@@ -115,6 +117,8 @@ run_batch() {
         --delay "$DELAY" \
         --max-retries "$MAX_RETRIES" \
         --max "$batch" \
+        --pid-file "$PID_FILE" \
+        --heartbeat-file "$HEARTBEAT_FILE" \
         2>&1 | tee -a "$LOG" > "$tmp_out" || true
     output=$(cat "$tmp_out")
     rm -f "$tmp_out"
