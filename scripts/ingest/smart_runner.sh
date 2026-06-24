@@ -31,6 +31,17 @@ LOG="/tmp/ingest-smart.log"
 MAX_BATCH=200
 DELAY=5
 MAX_RETRIES=5
+
+# Resolve log_dir from config for PID/heartbeat files (ADR-003)
+LOG_DIR=$(python3 -c "
+import yaml
+p = '$LOOM_ROOT/config/loom.yml'
+if __import__('pathlib').Path(p).exists():
+    d = yaml.safe_load(open(p))
+    print(d.get('log_dir', '/Users/th/GitHub/TechLoom/logs'))
+else:
+    print('/Users/th/GitHub/TechLoom/logs')
+")
 PID_FILE="$LOG_DIR/ingest.pid"
 HEARTBEAT_FILE="$LOG_DIR/ingest-heartbeat.txt"
 
