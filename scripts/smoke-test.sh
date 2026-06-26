@@ -103,20 +103,33 @@ if [ -f "$DIGEST_FILE" ]; then
         warn "Today's digest too small ($SIZE bytes)"
     fi
 
-    # ── Semantic check 1: LLM curation executed? ──
-    # 🎯 followed by reason text = LLM curation executed
-    # ⚠️ 降级模式 = degraded mode (also valid)
-    # Articles < 10 = curation skipped by design (no 🎯 expected)
+    # ── Semantic check 1: Top-10 count ──
+    # 2026-06-25 incident: LLM returned only 7 articles despite 50 candidates
     ENTRY_COUNT=$(grep -cE '^\*\*[0-9]+\.' "$DIGEST_FILE" 2>/dev/null || echo "0")
     ENTRY_COUNT=$(echo "$ENTRY_COUNT" | tr -d ' \n')
-    if [ "$ENTRY_COUNT" -lt 10 ] 2>/dev/null; then
-        pass "LLM curation: skipped ($ENTRY_COUNT articles < 10 threshold)"
-    elif grep -qE '🎯 .+' "$DIGEST_FILE"; then
-        pass "LLM curation: 入选理由 present (curation executed)"
-    elif grep -q "⚠️.*降级模式" "$DIGEST_FILE"; then
-        warn "LLM curation: degraded (check stderr log for reason)"
+    if [ "$ENTRY_COUNT" -ge 10 ] 2>/dev/null; then
+        pass "Article count: $ENTRY_COUNT (≥10)"
+    elif [ "$ENTRY_COUNT" -ge 5 ] 2>/dev/null; then
+        warn "Article count: $ENTRY_COUNT (<10, may indicate LLM under-selection)"
     else
-        fail "LLM curation: no 入选理由 and no degradation banner — curation may have silently failed"
+        fail "Article count: $ENTRY_COUNT (far below expected 10)"
+    fi
+
+    # ── Semantic check 1b: LLM curation executed? ──
+    if grep -qE '🎯 .+' "$DIGEST_FILE"; then
+        pass "LLM curation: 入选理由 present"
+    elif grep -q "⚠️.*降级模式" "$DIGEST_FILE"; then
+        warn "LLM curation: degraded (check stderr log)"
+    else
+        fail "LLM curation: no 入选理由 and no degradation banner — silent failure"
+    fi
+
+    # ── Semantic check 1c: Chinese titles present ──
+    YUANWEN_COUNT=$(grep -c '原文：' "$DIGEST_FILE" 2>/dev/null || echo "0")
+    if [ "$YUANWEN_COUNT" -ge 3 ] 2>/dev/null; then
+        pass "Chinese titles: $YUANWEN_COUNT entries with 原文 subline"
+    else
+        warn "Chinese titles: only $YUANWEN_COUNT entries with 原文 subline (expected $ENTRY_COUNT)"
     fi
 
     # ── Semantic check 2: Source diversity ──

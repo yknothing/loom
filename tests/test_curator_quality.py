@@ -655,3 +655,147 @@ class TestEffectiveScore:
             f"old high-quality ({old_score:.3f}). "
             "If this fails, recency decay is too weak."
         )
+
+
+# ═══════════════════════════════════════════════════════════
+# 8. TOP-10 ENFORCEMENT — NO FEWER THAN REQUESTED
+# ═══════════════════════════════════════════════════════════
+
+class TestTop10Enforcement:
+    """Verify the curation prompt forces selecting exactly N articles.
+
+    2026-06-25 incident: LLM selected only 7 out of 50 candidates.
+    The prompt said '可以少选，宁缺毋滥' which gave the LLM permission
+    to return fewer than requested. This is a correctness bug disguised
+    as a design choice.
+    """
+
+    def test_prompt_says_must_select_all(self):
+        """The curation prompt must say '必须选满' not '可以少选'."""
+        candidates = [{"title": f"Article {i}", "summary": "x", "category": "ai"} for i in range(20)]
+        prompt = curator._build_curation_prompt(candidates, top_n=10)
+
+        assert "必须选满" in prompt, (
+            "Prompt must contain '必须选满' to force full selection. "
+            "The old '可以少选' wording caused the LLM to return only 7 articles."
+        )
+        assert "可以少选" not in prompt, (
+            "Prompt must NOT contain '可以少选' — this gave the LLM permission "
+            "to return fewer than requested."
+        )
+        assert "宁缺毋滥" not in prompt, (
+            "Prompt must NOT contain '宁缺毋滥' — this was abused as cover for "
+            "a selection bug. Force selection of N articles."
+        )
+
+    def test_prompt_requests_chinese_title(self):
+        """The prompt must ask for chinese_title field."""
+        candidates = [{"title": "Test", "summary": "x", "category": "ai"}]
+        prompt = curator._build_curation_prompt(candidates, top_n=10)
+        assert "chinese_title" in prompt, (
+            "Prompt must request chinese_title for each selection. "
+            "Bruce wants Chinese titles as headlines, not raw English."
+        )
+
+    def test_prompt_requests_short_summary(self):
+        """The prompt must ask for short_summary field."""
+        candidates = [{"title": "Test", "summary": "x", "category": "ai"}]
+        prompt = curator._build_curation_prompt(candidates, top_n=10)
+        assert "short_summary" in prompt, (
+            "Prompt must request short_summary for each selection. "
+            "Bruce wants one-line summaries, not long paragraphs."
+        )
+
+    def test_prompt_json_schema_includes_all_fields(self):
+        """The JSON schema in the prompt must include chinese_title and short_summary."""
+        candidates = [{"title": "Test", "summary": "x", "category": "ai"}]
+        prompt = curator._build_curation_prompt(candidates, top_n=10)
+
+        # Check JSON schema example in prompt
+        assert '"chinese_title"' in prompt, "JSON schema missing chinese_title"
+        assert '"short_summary"' in prompt, "JSON schema missing short_summary"
+        assert '"reason"' in prompt, "JSON schema missing reason"
+
+
+class TestDigestChineseTitleFormat:
+    """Verify _format_digest uses Chinese title as headline when available.
+
+    Format (2026-06-25 Bruce feedback):
+      **1. 中文标题**
+      原文：English Title — Source
+      一句话摘要
+      🎯 入选理由
+    """
+
+    @pytest.fixture
+    def articles_with_chinese_titles(self, tmp_path):
+        rss_dir = tmp_path / "raw" / "rss"
+        rss_dir.mkdir(parents=True, exist_ok=True)
+
+        filepath = rss_dir / "2026-06-25-test.md"
+        filepath.write_text(
+            f"---\nsource: Test Source\nurl: https://example.com\n"
+            f"date: 2026-06-25\n---\n\n# Test Article\n"
+        )
+
+        return [{
+            "title": "Building a Stateless Git Server on Object Storage",
+            "title_zh": "在对象存储上构建无状态 Git 服务器",
+            "summary": "Old long summary that should not be used when short_summary exists.",
+            "category": "engineering",
+            "pub_date": "2026-06-25",
+            "tags": ["git", "cloud"],
+            "key_insights": ["insight"],
+            "filepath": str(filepath),
+            "quality_score": 0.85,
+            "_chinese_title": "用对象存储构建无状态 Git 服务器",
+            "_short_summary": "通过模拟文件系统将 Git 对象模型与 Tigris 对象存储结合，实现云原生 Git 托管。",
+            "_curation_reason": "Git 对象模型与对象存储的兼容性创新",
+        }]
+
+    def test_chinese_title_is_headline(self, articles_with_chinese_titles):
+        """Chinese title must appear as the bold headline, not the English title."""
+        digest = curator._format_digest(articles_with_chinese_titles, subtitle="测试")
+
+        assert "**1. 用对象存储构建无状态 Git 服务器**" in digest, (
+            "Chinese title must be the bold headline. Got:\n" + digest[:500]
+        )
+
+    def test_original_title_as_subline(self, articles_with_chinese_titles):
+        """English title must appear on a separate line after the headline."""
+        digest = curator._format_digest(articles_with_chinese_titles, subtitle="测试")
+
+        assert "原文：" in digest, (
+            "Must have '原文：' prefix for the original English title"
+        )
+        assert "Building a Stateless Git Server" in digest, (
+            "Original English title must be present"
+        )
+
+    def test_short_summary_used_over_db_summary(self, articles_with_chinese_titles):
+        """_short_summary must be used instead of the long DB summary."""
+        digest = curator._format_digest(articles_with_chinese_titles, subtitle="测试")
+
+        assert "通过模拟文件系统" in digest, (
+            "_short_summary content must appear in digest"
+        )
+        assert "Old long summary" not in digest, (
+            "DB summary must NOT appear when _short_summary is available"
+        )
+
+    def test_blank_line_before_entry(self, articles_with_chinese_titles):
+        """Blank line must precede each entry for visual separation."""
+        digest = curator._format_digest(articles_with_chinese_titles, subtitle="测试")
+        lines = digest.split("\n")
+
+        entry_idx = None
+        for i, line in enumerate(lines):
+            if line.startswith("**1."):
+                entry_idx = i
+                break
+
+        assert entry_idx is not None, "Entry not found"
+        assert entry_idx > 0, "Entry must not be at line 0"
+        assert lines[entry_idx - 1].strip() == "", (
+            f"Line before entry must be blank, got: '{lines[entry_idx-1]}'"
+        )
