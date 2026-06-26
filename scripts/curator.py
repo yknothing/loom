@@ -477,13 +477,22 @@ def _format_digest(articles: list[dict], subtitle: str,
         source = _resolve_source(art.get("filepath", ""))
         source_attr = f" — {source}" if source else ""
 
-        # Summary: trim to 200 chars for conciseness
-        summary = art.get("summary", "")
+        # Prefer LLM-generated Chinese title; fall back to original
+        chinese_title = art.get("_chinese_title", "")
+        original_title = art.get("title", "")
+
+        # Prefer LLM-generated one-line summary; fall back to DB summary
+        short_summary = art.get("_short_summary", "")
+        summary = short_summary if short_summary else art.get("summary", "")
         if len(summary) > 200:
             summary = summary[:200] + "…"
 
         lines.append("")
-        lines.append(f"**{i}. {art['title']}**{source_attr}")
+        if chinese_title:
+            lines.append(f"**{i}. {chinese_title}**")
+            lines.append(f"原文：{original_title}{source_attr}")
+        else:
+            lines.append(f"**{i}. {original_title}**{source_attr}")
         if summary:
             lines.append(f"{summary}")
 
@@ -513,10 +522,14 @@ Output strictly as JSON, no markdown fences, no extra text."""
 def _build_curation_prompt(candidates: list[dict], top_n: int) -> str:
     """Build a structured prompt for LLM curation with 5-dim scores."""
     lines = [
-        f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的文章，最多 {top_n} 篇。",
-        "如果高质量文章不足 {top_n} 篇，可以少选。宁缺毋滥，不要凑数。",
+        f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的文章，必须选满 {top_n} 篇。",
+        f"候选不足 {top_n} 篇时全部入选，但不得少选。",
         "考虑因素：洞察深度、主题多样性、来源多样性。",
-        "每篇附入选理由（一句话，说明核心价值）。",
+        "",
+        "每篇需要提供：",
+        "- chinese_title: 中文标题（翻译原文标题或用一句话概括主旨，15-30字）",
+        "- short_summary: 一句话摘要（核心观点，让读者一眼看懂这篇文章在说什么）",
+        "- reason: 入选理由（一句话，说明核心价值）",
         "",
         "--- 候选文章 ---",
         "",
@@ -552,10 +565,10 @@ def _build_curation_prompt(candidates: list[dict], top_n: int) -> str:
     lines.append("")
     lines.append("请返回 JSON 格式：")
     lines.append(
-        '{"selections": [{"rank": 1, "title": "...", "reason": "入选理由"}, ...]}'
+        '{"selections": [{"rank": 1, "title": "原始英文标题", "chinese_title": "中文标题", "short_summary": "一句话摘要", "reason": "入选理由"}, ...]}'
     )
     lines.append("")
-    lines.append("只返回 JSON，不要有其他内容。")
+    lines.append(f"只返回 JSON，不要有其他内容。必须选满 {top_n} 篇。")
 
     return "\n".join(lines)
 
@@ -739,6 +752,8 @@ def llm_curate(
                 if matched:
                     matched["_curation_rank"] = rank
                     matched["_curation_reason"] = reason
+                    matched["_chinese_title"] = sel.get("chinese_title", "")
+                    matched["_short_summary"] = sel.get("short_summary", "")
                     result.append(matched)
 
             if result:
