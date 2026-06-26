@@ -117,6 +117,27 @@ else
     VIOLATIONS=$((VIOLATIONS + 1))
 fi
 
+# ── Rule 10: Prevent prompt rationalization anti-patterns ──
+# These phrases turn deterministic output specs into "optional" suggestions,
+# giving LLMs permission to return fewer results than required.
+# See ADR-004: docs/adr/004-rationalization-anti-pattern.md
+# Note: inline (not using check()) because the pattern needs grep -E for alternation.
+prompt_files="scripts/curator.py scripts/ingest/prompts.py"
+prompt_bad=$(grep -rnE '(宁缺毋滥|可以少选|可以省略|可以跳过|if.possible|if.available|preferably|ideally|视情况|酌情)' $prompt_files 2>/dev/null \
+    | grep -v '.git/' \
+    | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' \
+    || true)
+if [ -n "$prompt_bad" ]; then
+    echo -e "${RED}❌ R10: Prompt anti-pattern: rationalization language found${NC}"
+    echo "$prompt_bad"
+    echo "   Replace with '必须选满 N 篇' or equivalent hard constraint."
+    echo "   See: docs/adr/004-rationalization-anti-pattern.md"
+    echo ""
+    VIOLATIONS=$((VIOLATIONS + 1))
+else
+    echo -e "${GREEN}✅ R10: No prompt rationalization patterns${NC}"
+fi
+
 echo ""
 if [ "$VIOLATIONS" -eq 0 ]; then
     echo -e "${GREEN}🛡️  All guards passed ($VIOLATIONS violations)${NC}"
