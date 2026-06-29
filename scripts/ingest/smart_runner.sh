@@ -72,18 +72,24 @@ conn.close()
 "
 }
 
-probe_mimo() {
+probe_provider() {
+    local prov="${1:-mimo}"
     python3 -c "
 import sys, os
 sys.path.insert(0, os.path.join('$LOOM_ROOT', 'scripts'))
-from ingest.providers import resolve_api_key
-key = resolve_api_key('xiaomimimo:default') or ''
+from ingest.providers import get_provider, resolve_api_key
+
+prov_name = '$prov'
+prov = get_provider(prov_name)
+key_profile = prov.get('key_profile', prov_name)
+key = resolve_api_key(key_profile) or ''
 if not key:
     print('FAIL no API key')
     exit(1)
 
 import urllib.request, time
-url = 'https://token-plan-sgp.xiaomimimo.com/v1/models'
+base_url = prov.get('base_url', 'https://token-plan-sgp.xiaomimimo.com/v1')
+url = base_url.rstrip('/') + '/models'
 req = urllib.request.Request(url)
 req.add_header('Content-Type', 'application/json')
 req.add_header('Authorization', f'Bearer {key}')
@@ -160,7 +166,7 @@ while true; do
     echo "⏳ $pending pending | Provider: $provider ($(date +%H:%M:%S))" | tee -a "$LOG"
 
     # Advisory probe (non-blocking) — logs health signal only
-    result=$(probe_mimo)
+    result=$(probe_provider "$provider")
     echo "  Health probe: $result" | tee -a "$LOG"
     if echo "$result" | grep -q "^FAIL"; then
         echo "  ⚠️  Probe failed (advisory) — proceeding with ingest, worker retries will handle transient errors" | tee -a "$LOG"
