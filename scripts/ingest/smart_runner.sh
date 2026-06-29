@@ -117,7 +117,7 @@ run_batch() {
         return 0
     fi
 
-    echo "📦 Running $batch articles with $prov ($(date +%H:%M:%S))" | tee -a "$LOG"
+    echo "📦 Running $batch articles with $prov ($(date +%H:%M:%S))" | tee -a "$LOG" >&2
 
     # Capture output to a temp file (avoids pipefail issues with command substitution)
     # parallel_runner may exit non-zero on partial failures — we still need counts

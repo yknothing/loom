@@ -141,7 +141,7 @@ def main():
     parser.add_argument("--delay", type=float, default=3.0,
                         help="Delay between requests in seconds (serial mode)")
     parser.add_argument("--provider", default="mimo",
-                        choices=["mimo", "kimi", "deepseek"],
+                        choices=["mimo", "kimi", "deepseek", "volcengine-plan"],
                         help="LLM provider (default: mimo)")
     parser.add_argument("--pid-file", default=None,
                         help="PID file path for watchdog monitoring")
@@ -168,6 +168,9 @@ def main():
     elif args.provider == "deepseek":
         args.model = args.model if args.model != "mimo-v2.5-pro" else "deepseek-chat"
         args.base_url = args.base_url if args.base_url != "https://token-plan-sgp.xiaomimimo.com/v1" else "https://api.deepseek.com/v1"
+    elif args.provider == "volcengine-plan":
+        args.model = "minimax-m3"
+        args.base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
 
     queue = TaskQueue(str(DB_PATH))
     queue.reset_stuck_tasks()
