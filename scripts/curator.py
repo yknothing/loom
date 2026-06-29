@@ -597,14 +597,16 @@ def _parse_llm_curation(content: str) -> Optional[list[dict]]:
     return None
 
 
-def _resolve_curation_api_key(provider: str = "mimo") -> str:
+def _resolve_curation_api_key(provider: str = None) -> str:
     """Resolve API key for LLM curation. Raises CuratorError if unavailable.
 
     Contract: LLM curation REQUIRES a valid API key. If none is available,
     we fail fast with a clear error rather than silently degrading.
     """
-    from ingest.providers import get_provider, resolve_api_key
+    from ingest.providers import get_provider, resolve_api_key, default_provider
 
+    if provider is None:
+        provider = default_provider()
     prov = get_provider(provider)
     key_profile = prov.get("key_profile", provider)
 
@@ -622,7 +624,7 @@ def _resolve_curation_api_key(provider: str = "mimo") -> str:
 def llm_curate(
     candidates: list[dict],
     top_n: int = 10,
-    provider: str = "mimo",
+    provider: str = None,
     timeout: int = 120,
 ) -> list[dict]:
     """Use LLM to curate the final reading list from coarse-filtered candidates.
@@ -651,8 +653,10 @@ def llm_curate(
         return candidates[:top_n]
 
     # ── Pre-condition: API key MUST be available ──
-    from ingest.providers import get_provider
+    from ingest.providers import get_provider, default_provider
 
+    if provider is None:
+        provider = default_provider()
     prov = get_provider(provider)
     api_key = _resolve_curation_api_key(provider)
     base_url = prov["base_url"]
