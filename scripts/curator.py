@@ -945,7 +945,7 @@ def main():
                                      degrade_reason=degrade_reason))
 
             if articles:
-                save_digest_state(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                save_digest_state(datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
         else:
             candidates = get_curated_articles_since(
                 since_ts, min_quality=args.min_quality, top_n=50
@@ -981,7 +981,7 @@ def main():
                     )
 
             if articles:
-                save_digest_state(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                save_digest_state(datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
     else:
         candidates = get_curated_articles(
             days=args.days, min_quality=args.min_quality, top_n=50

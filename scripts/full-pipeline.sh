@@ -239,7 +239,7 @@ if since_ts:
         from curator import _format_digest
         digest = _format_digest(articles, subtitle=f'增量精选 (since {since_ts})',
                                degraded=degraded, degrade_reason=degrade_reason)
-        save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        save_digest_state(datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'))
     else:
         digest = f'📭 今日无新内容入库。(上次 digest: {since_ts})\\n\\n可能原因：RSS 抓取失败或 ingest 未完成。'
         # Do NOT update state — next run will retry the same window
@@ -262,7 +262,7 @@ else:
         from curator import _format_digest
         digest = _format_digest(articles, subtitle='最近 1 天',
                                degraded=degraded, degrade_reason=degrade_reason)
-        save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        save_digest_state(datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'))
     else:
         digest = '📭 暂无文章入库。'
 print(digest)
