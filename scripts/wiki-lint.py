@@ -22,6 +22,10 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+try:
+    from scripts.timezone import TZ
+except ImportError:
+    from timezone import TZ
 from ingest.config import wiki_dir
 
 WIKI_DIR = wiki_dir()
@@ -187,7 +191,7 @@ def check_frontmatter(pages: dict) -> list[tuple[str, list[str]]]:
 def check_stale_pages(pages: dict, threshold_days: int = 30) -> list[tuple[str, str]]:
     """Return [(page, last_updated), ...] for pages older than threshold."""
     stale = []
-    cutoff = date.today() - timedelta(days=threshold_days)
+    cutoff = TZ.today() - timedelta(days=threshold_days)
     for rel, info in pages.items():
         updated_str = info["meta"].get("updated", "")
         if updated_str:
@@ -209,7 +213,7 @@ def check_stale_pages(pages: dict, threshold_days: int = 30) -> list[tuple[str, 
 def fix_frontmatter(pages: dict, issues: list) -> int:
     """Auto-fix safe frontmatter issues. Returns count of fixed pages."""
     fixed = 0
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
 
     for rel, missing in issues:
         info = pages[rel]

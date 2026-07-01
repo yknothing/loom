@@ -4,6 +4,7 @@
 # Designed to be called by OpenClaw cron at 8:00 AM
 
 set -euo pipefail
+export TZ=Asia/Singapore   # display timezone; DB state uses UTC via timezone.py
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 

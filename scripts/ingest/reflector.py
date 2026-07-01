@@ -32,6 +32,7 @@ from typing import Optional
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+from ..timezone import TZ
 from ingest.prompts import REFLECT_SYSTEM_PROMPT, build_reflect_prompt
 from ingest.config import db_path, wiki_dir, data_dir
 
@@ -356,7 +357,7 @@ def write_synthesis_article(synthesis: dict, cluster_tags: list[str],
         slug = f"synthesis-{slug}"
 
     path = wiki_dir / "ideas" / f"{slug}.md"
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = TZ.now_display().strftime("%Y-%m-%d")
 
     meta = {
         "title": title,
@@ -415,7 +416,7 @@ def rebuild_index(wiki_dir: Path):
                 title = meta.get("title") or meta.get("name") or p.stem
                 pages[rel] = title
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = TZ.now_display().strftime("%Y-%m-%d")
 
     sections = {
         "ideas": ("🧠 概念 (ideas/)", []),
@@ -456,7 +457,7 @@ def append_reflect_log(wiki_dir: Path, clusters_count: int,
                        synthesis_count: int, themes: list[str]):
     """Append reflector run to wiki/log.md."""
     log_path = wiki_dir / "log.md"
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = TZ.now_display().strftime("%Y-%m-%d")
     themes_str = ", ".join(themes[:10]) if themes else "无"
 
     entry = (
@@ -565,7 +566,7 @@ def run_reflect(articles: int = 20, since: Optional[str] = None,
 
     # Update state
     state = _read_state()
-    state["last_run"] = datetime.now().isoformat()
+    state["last_run"] = TZ.now_display().isoformat()
     state["last_clusters"] = len(clusters)
     state["last_synthesis_count"] = synthesis_count
     _write_state(state)

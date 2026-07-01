@@ -14,6 +14,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
+from ..timezone import TZ
+
+
 def _default_queue_path() -> Path:
     """Resolve the queue file via central config (was a cwd-relative path)."""
     try:
@@ -29,13 +32,13 @@ REVIEW_QUEUE_PATH = _default_queue_path()
 def _load(path: Path) -> dict:
     """Load the queue file, creating an empty one if needed."""
     if not path.exists():
-        return {"version": 1, "updated": datetime.now().isoformat(), "items": []}
+        return {"version": 1, "updated": TZ.now_utc().isoformat(), "items": []}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _save(path: Path, data: dict):
     """Atomic write via temp file + rename."""
-    data["updated"] = datetime.now().isoformat()
+    data["updated"] = TZ.now_utc().isoformat()
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
@@ -50,7 +53,7 @@ def enqueue_review(item_type: str, data: dict, source: str):
         "id": f"rev_{uuid.uuid4().hex[:8]}",
         "type": item_type,
         "status": "pending",
-        "created": datetime.now().isoformat(),
+        "created": TZ.now_utc().isoformat(),
         "source": source,
         "data": data,
     }
@@ -79,7 +82,7 @@ def mark_resolved(item_id: str, resolution: str):
         if item["id"] == item_id:
             item["status"] = "resolved"
             item["resolution"] = resolution
-            item["resolved_at"] = datetime.now().isoformat()
+            item["resolved_at"] = TZ.now_utc().isoformat()
             _save(path, queue)
             return
     raise ValueError(f"Item {item_id} not found")
@@ -107,7 +110,7 @@ def clear_resolved(older_than_days: int = 30):
     if not path.exists():
         return
     queue = _load(path)
-    cutoff = datetime.now() - timedelta(days=older_than_days)
+    cutoff = TZ.now_utc() - timedelta(days=older_than_days)
     before = len(queue["items"])
     queue["items"] = [
         i for i in queue["items"]

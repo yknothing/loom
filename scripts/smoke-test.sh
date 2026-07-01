@@ -5,6 +5,7 @@
 # Updated 2026-06-16: Added semantic checks for LLM curation, source diversity,
 # and digest content quality. The old "file exists" check was insufficient.
 set -euo pipefail
+export TZ=Asia/Singapore   # display timezone; DB state uses UTC via timezone.py
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOOM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -210,7 +211,7 @@ ts = d.get('last_digest_ts', '')
 if ts:
     from datetime import datetime
     dt = datetime.strptime(ts, '%Y-%m-%d %H:%M:%S')
-    age_h = (datetime.now() - dt).total_seconds() / 3600
+    age_h = (datetime.utcnow() - dt).total_seconds() / 3600
     print(f'{age_h:.1f}')
 else:
     print('unknown')
@@ -342,7 +343,7 @@ row = cur.fetchone()
 if row and row[0]:
     from datetime import datetime
     dt = datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S')
-    age_h = (datetime.now() - dt).total_seconds() / 3600
+    age_h = (datetime.utcnow() - dt).total_seconds() / 3600
     print(f'{age_h:.1f}')
 else:
     print('never')

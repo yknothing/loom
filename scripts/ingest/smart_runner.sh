@@ -10,6 +10,7 @@
 #   - Post-batch circuit breaker: >50% failure rate → switch provider or cooldown
 
 set -uo pipefail
+export TZ=Asia/Singapore   # display timezone; DB state uses UTC via timezone.py
 # Note: intentionally NOT using set -e. We need to capture parallel_runner exit
 # codes and handle failures gracefully, not abort the entire runner.
 

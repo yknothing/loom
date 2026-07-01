@@ -9,6 +9,8 @@ from pathlib import Path
 from datetime import date
 from typing import Tuple
 
+from ..timezone import TZ
+
 from .config import wiki_dir as _wiki_dir
 
 WIKI_DIR = _wiki_dir()
@@ -280,7 +282,7 @@ def write_ingest_result(result: dict) -> list[str]:
     Returns list of updated wiki page paths.
     """
     updated = []
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
     filepath = result.get("_filepath", "")
 
     title_zh = result.get("title_zh", "")
@@ -438,7 +440,7 @@ def rebuild_index():
                 title = meta.get("title") or meta.get("name") or p.stem
                 pages[rel] = title
 
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
 
     sections = {
         "ideas": ("🧠 概念 (ideas/)", []),
@@ -477,7 +479,7 @@ def rebuild_index():
 
 def append_log(source: str, title: str, updated_pages: list[str],
                tokens_in: int = 0, tokens_out: int = 0, model: str = ""):
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
     pages_str = ", ".join(updated_pages)
     entry = (
         f"\n## [{today}] llm-ingest-v2 | {title}\n"

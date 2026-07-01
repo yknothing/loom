@@ -29,6 +29,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from ..timezone import TZ
+
 
 from ingest.config import data_dir
 
@@ -57,7 +59,7 @@ def log_failure(
             total_latency += entry.get("latency_ms", 0)
 
     entry = {
-        "ts": datetime.now().isoformat(timespec="seconds"),
+        "ts": TZ.now_utc().isoformat(timespec="seconds"),
         "filepath": filepath,
         "filename": os.path.basename(filepath),
         "title": title or os.path.basename(filepath),

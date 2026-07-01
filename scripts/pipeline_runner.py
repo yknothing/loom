@@ -29,6 +29,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+# Global timezone singleton
+try:
+    from scripts.timezone import TZ
+except ImportError:
+    from timezone import TZ
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 LOOM_ROOT = SCRIPTS_DIR.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -44,7 +50,7 @@ DATA_DIR = data_dir()
 PID_FILE = Path("/tmp/loom-pipeline.pid")
 VAULT_DIR = Path("/Volumes/t7_shield/ObsidianVault/llmwiki")
 
-RUN_ID = datetime.now().strftime("%Y%m%d-%H%M%S")
+RUN_ID = TZ.now_display().strftime("%Y%m%d-%H%M%S")
 PIPELINE_LOG = LOG_DIR / f"pipeline-{RUN_ID}.log"
 
 # ── Signal handling ───────────────────────────────────────────
@@ -65,7 +71,7 @@ signal.signal(signal.SIGINT, _handle_signal)
 # ── Logging ───────────────────────────────────────────────────
 
 def _log(msg: str):
-    ts = datetime.now().strftime("%H:%M:%S")
+    ts = TZ.now_display().strftime("%H:%M:%S")
     line = f"[{ts}] {msg}"
     print(line, flush=True)
     with open(PIPELINE_LOG, "a") as f:
@@ -340,7 +346,7 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
 
     daily_dir = WIKI_DIR / "daily"
     daily_dir.mkdir(parents=True, exist_ok=True)
-    today_digest = daily_dir / f"{datetime.now().strftime('%Y-%m-%d')}.md"
+    today_digest = daily_dir / f"{TZ.now_display().strftime('%Y-%m-%d')}.md"
 
     # Run curator inline via Python
     digest_script = (
@@ -349,6 +355,7 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         "from curator import load_digest_state, save_digest_state\n"
         "from curator import get_curated_articles_since, get_curated_articles\n"
         "from curator import llm_curate, CuratorError, _format_digest\n"
+        "from timezone import TZ\n"
         "from datetime import datetime\n"
         "\n"
         f"degraded = {degraded}\n"
@@ -384,11 +391,11 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         "else:\n"
         "    articles = articles[:10]\n"
         "\n"
-        "subtitle = f'增量精选 (since {since_ts})' if since_ts else '最近 1 天'\n"
+        "subtitle = f'增量精选 (since {since_ts} UTC · ' + TZ.fmt_display() + ' SGT)' if since_ts else '最近 1 天'\n"
         "digest = _format_digest(articles, subtitle=subtitle,\n"
         "                       degraded=curation_degraded,\n"
         "                       degrade_reason=curation_reason)\n"
-        "save_digest_state(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))\n"
+        "save_digest_state(TZ.fmt_utc())\n"
         "print(digest)\n"
     )
 
@@ -601,7 +608,7 @@ def run_pipeline(resume: bool = False, single_step: str = None):
         return 1
     finally:
         _remove_pid()
-        _log(f"Done: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        _log(f"Done: {TZ.fmt_display()}")
         _log(f"Log: {PIPELINE_LOG}")
 
 

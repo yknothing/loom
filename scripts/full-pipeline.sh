@@ -13,6 +13,10 @@
 
 set -uo pipefail
 
+# ── Display timezone: all shell date/time uses Singapore (UTC+8) ──
+# DB and state-file timestamps are UTC, managed by scripts/timezone.py (TZ singleton).
+export TZ=Asia/Singapore
+
 export SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export LOOM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -214,7 +218,7 @@ DIGEST_OUTPUT=$(python3 -c "
 import sys, os
 sys.path.insert(0, os.environ['SCRIPT_DIR'])
 from curator import generate_digest, load_digest_state, save_digest_state
-from datetime import datetime
+from timezone import TZ
 
 # --since-last mode: only include genuinely new articles.
 # NO fallback to days=7 — if there are no new articles, say so explicitly.
@@ -237,11 +241,11 @@ if since_ts:
         articles = articles[:10]
     if articles:
         from curator import _format_digest
-        digest = _format_digest(articles, subtitle=f'增量精选 (since {since_ts})',
+        digest = _format_digest(articles, subtitle=f'增量精选 (since {since_ts} UTC · {TZ.fmt_display()} SGT)',
                                degraded=degraded, degrade_reason=degrade_reason)
-        save_digest_state(datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'))
+        save_digest_state(TZ.fmt_utc())
     else:
-        digest = f'📭 今日无新内容入库。(上次 digest: {since_ts})\\n\\n可能原因：RSS 抓取失败或 ingest 未完成。'
+        digest = f'📭 今日无新内容入库。(上次 digest: {since_ts})\n\n可能原因：RSS 抓取失败或 ingest 未完成。'
         # Do NOT update state — next run will retry the same window
 else:
     # First-ever run: use 1-day window
@@ -262,7 +266,7 @@ else:
         from curator import _format_digest
         digest = _format_digest(articles, subtitle='最近 1 天',
                                degraded=degraded, degrade_reason=degrade_reason)
-        save_digest_state(datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'))
+        save_digest_state(TZ.fmt_utc())
     else:
         digest = '📭 暂无文章入库。'
 print(digest)

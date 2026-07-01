@@ -17,6 +17,13 @@ from collections import Counter
 from datetime import datetime, date, timedelta
 from pathlib import Path
 
+# Global timezone singleton
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from scripts.timezone import TZ
+except ImportError:
+    from timezone import TZ
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -29,12 +36,12 @@ DAILY_DIR = WIKI_DIR / "daily"
 
 def get_current_week() -> str:
     """Return current ISO week string like '2026-W22'."""
-    return date.today().strftime("%G-W%V")
+    return TZ.today().strftime("%G-W%V")
 
 
 def get_current_month() -> str:
     """Return current month string like '2026-05'."""
-    return date.today().strftime("%Y-%m")
+    return TZ.today().strftime("%Y-%m")
 
 
 def parse_log_entries(since: date | None = None) -> list[dict]:
@@ -117,7 +124,7 @@ def generate_weekly_digest(week_str: str) -> str:
         all_updated_pages.update(e.get("updated", []))
 
     # Build digest
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
     lines = [
         f"---",
         f"period: {week_str}",
@@ -268,7 +275,7 @@ def generate_monthly_digest(month_str: str) -> str:
             stem = p.split("/", 1)[-1].replace(".md", "").replace("-", " ")
             prev_topic_counter.update(stem.split())
 
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
     lines = [
         "---",
         f"period: {month_str}",
@@ -398,7 +405,7 @@ def main():
         print(f"✅ Written to wiki/daily/{month_str}-monthly.md")
 
         # Append to log
-        today = date.today().isoformat()
+        today = TZ.today().isoformat()
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(f"\n## [{today}] digest | Monthly digest {month_str}\n")
             f.write(f"生成: wiki/daily/{month_str}-monthly.md\n")
@@ -416,7 +423,7 @@ def main():
     print(f"✅ Written to wiki/daily/{week_str}.md")
 
     # Append to log
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(f"\n## [{today}] digest | Weekly digest {week_str}\n")
         f.write(f"生成: wiki/daily/{week_str}.md\n")

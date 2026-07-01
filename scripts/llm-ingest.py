@@ -27,6 +27,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from ingest.config import raw_dir as _raw_dir, wiki_dir as _wiki_dir
+try:
+    from scripts.timezone import TZ
+except ImportError:
+    from timezone import TZ
 
 RAW_DIR = _raw_dir()
 WIKI_DIR = _wiki_dir()
@@ -187,7 +191,7 @@ def get_processed_files() -> set[str]:
 
 def append_log(source: str, title: str, updated_pages: list[str]):
     """Append an entry to log.md."""
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
     pages_str = ", ".join(updated_pages)
     entry = (
         f"\n## [{today}] ingest | {title}\n"
@@ -215,7 +219,7 @@ def scan_wiki_pages() -> dict[str, str]:
 def rebuild_index():
     """Rebuild wiki/index.md from current wiki pages."""
     pages = scan_wiki_pages()
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
 
     sections = {
         "ideas": ("🧠 概念 (ideas/)", []),
@@ -278,7 +282,7 @@ def ingest_file(filepath: Path, dry_run: bool = False) -> list[str]:
     urls = extract_urls(text)
     people = guess_people(text, keywords)
     source_type = detect_source_type(filepath)
-    today = date.today().isoformat()
+    today = TZ.today().isoformat()
 
     print(f"  📄 {filepath.name} → title=\"{title}\"")
     print(f"     keywords: {', '.join(keywords[:8])}")

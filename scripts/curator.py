@@ -33,6 +33,12 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
 
+# Global timezone singleton
+try:
+    from scripts.timezone import TZ
+except ImportError:
+    from timezone import TZ
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -56,7 +62,7 @@ def _log_event(event: str, **kwargs) -> None:
     Format: [ISO timestamp] [curator] EVENT key=value ...
     All events go to stderr so they don't pollute digest stdout.
     """
-    ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    ts = TZ.now_display().strftime("%Y-%m-%dT%H:%M:%S")
     parts = [f"[{ts}]", "[curator]", event]
     for k, v in kwargs.items():
         parts.append(f"{k}={v}")
@@ -194,7 +200,7 @@ def _recency_weight(pub_date: Optional[date], half_life_days: int = 7) -> float:
     """
     if pub_date is None:
         return 1.0
-    days_ago = (date.today() - pub_date).days
+    days_ago = (TZ.today() - pub_date).days
     if days_ago <= 0:
         return 1.0
     return 0.5 ** (days_ago / half_life_days)
@@ -229,7 +235,7 @@ def _row_to_article(row) -> dict:
         "related_topics": _parse_json_field(row["related_topics"]),
         "people": _parse_json_field(row["people"]),
         "orgs": _parse_json_field(row["orgs"]),
-        "pub_date": pub_date.isoformat() if pub_date else str(date.today()),
+        "pub_date": pub_date.isoformat() if pub_date else str(TZ.today()),
         "_pub_date": pub_date,
         "filepath": row["filepath"],
     }
@@ -371,7 +377,7 @@ def get_curated_articles(
     queue = TaskQueue(str(DB_PATH))
     conn = queue._conn
 
-    today = date.today()
+    today = TZ.today()
     cutoff = today - timedelta(days=days)
     cutoff_str = cutoff.strftime("%Y-%m-%d")
 
@@ -464,7 +470,7 @@ def _format_digest(articles: list[dict], subtitle: str,
     if not articles:
         return "📭 暂无新文章。"
 
-    today_str = date.today().isoformat()
+    today_str = TZ.today().isoformat()
     lines = [f"🧠 **Cognitive Flywheel 洞见精选** ({today_str})", ""]
 
     if degraded:
@@ -945,7 +951,7 @@ def main():
                                      degrade_reason=degrade_reason))
 
             if articles:
-                save_digest_state(datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
+                save_digest_state(TZ.fmt_utc())
         else:
             candidates = get_curated_articles_since(
                 since_ts, min_quality=args.min_quality, top_n=50
@@ -981,7 +987,7 @@ def main():
                     )
 
             if articles:
-                save_digest_state(datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
+                save_digest_state(TZ.fmt_utc())
     else:
         candidates = get_curated_articles(
             days=args.days, min_quality=args.min_quality, top_n=50

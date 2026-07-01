@@ -10,6 +10,7 @@
 #   3. Orphaned running tasks (state recovery)
 #   4. Restart limit (prevents infinite restart loops)
 set -euo pipefail
+export TZ=Asia/Singapore   # display timezone; DB state uses UTC via timezone.py
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOG_DIR="/Users/th/GitHub/TechLoom/logs"

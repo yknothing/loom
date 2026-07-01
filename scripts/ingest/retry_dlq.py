@@ -21,6 +21,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from ..timezone import TZ
+
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -152,7 +154,7 @@ def retry_dlq(dry_run: bool = False, max_tasks: int = 0) -> dict:
 def risk_report() -> str:
     """Generate a risk report for permanent failures."""
     stats = get_dlq_stats()
-    lines = ["## ⚠️ Ingest Pipeline 风险报告", f"_生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}_", ""]
+    lines = ["## ⚠️ Ingest Pipeline 风险报告", f"_生成时间: {TZ.now_display().strftime('%Y-%m-%d %H:%M:%S')}_", ""]
 
     lines.append(f"### 总览")
     lines.append(f"- 失败任务总数: {stats['total_failed']}")
