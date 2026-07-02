@@ -141,7 +141,7 @@ def main():
     parser.add_argument("--delay", type=float, default=3.0,
                         help="Delay between requests in seconds (serial mode)")
     parser.add_argument("--provider", default="mimo",
-                        choices=["mimo", "kimi", "deepseek", "volcengine-plan", "zai"],
+                        choices=["mimo", "kimi", "deepseek", "volcengine-plan", "zai", "sensenova", "sensenova-glm"],
                         help="LLM provider (default: mimo)")
     parser.add_argument("--pid-file", default=None,
                         help="PID file path for watchdog monitoring")

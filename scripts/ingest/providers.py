@@ -80,6 +80,22 @@ BUILTIN_PROVIDERS = {
         "auth_header": "Bearer",
         "key_profile": "zai",
     },
+    "sensenova": {
+        "base_url": "https://token.sensenova.cn/v1",
+        "model": "sensenova-6.7-flash-lite",
+        "max_tokens": 65536,
+        "api": "openai",
+        "auth_header": "Bearer",
+        "key_profile": "sensenova",
+    },
+    "sensenova-glm": {
+        "base_url": "https://token.sensenova.cn/v1",
+        "model": "glm-5.2",
+        "max_tokens": 131072,
+        "api": "openai",
+        "auth_header": "Bearer",
+        "key_profile": "sensenova",
+    },
     "emergent": {
         "base_url": "",
         "model": "openai/gpt-5.1",
@@ -205,6 +221,13 @@ def resolve_api_key(profile: str) -> str:
                     return key
         except Exception:
             pass
+
+    # Fallback: read from ~/.config/<profile>-key (e.g. sensenova-key)
+    key_file = Path.home() / ".config" / f"{profile}-key"
+    if key_file.exists():
+        key = key_file.read_text(encoding="utf-8").strip()
+        if key:
+            return key
 
     raise KeyError(
         f"No API key found for provider profile '{profile}'. "
