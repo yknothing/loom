@@ -29,7 +29,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from ..timezone import TZ
+try:
+    from ..timezone import TZ
+except ImportError:
+    from timezone import TZ
 
 
 from ingest.config import data_dir

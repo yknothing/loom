@@ -141,7 +141,7 @@ def main():
     parser.add_argument("--delay", type=float, default=3.0,
                         help="Delay between requests in seconds (serial mode)")
     parser.add_argument("--provider", default="mimo",
-                        choices=["mimo", "kimi", "deepseek", "volcengine-plan"],
+                        choices=["mimo", "kimi", "deepseek", "volcengine-plan", "zai"],
                         help="LLM provider (default: mimo)")
     parser.add_argument("--pid-file", default=None,
                         help="PID file path for watchdog monitoring")
@@ -161,16 +161,13 @@ def main():
         HEARTBEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
         _write_heartbeat()
 
-    # Set defaults per provider
-    if args.provider == "kimi":
-        args.model = args.model if args.model != "mimo-v2.5-pro" else "kimi-for-coding"
-        args.base_url = args.base_url if args.base_url != "https://token-plan-sgp.xiaomimimo.com/v1" else "https://api.kimi.com/coding"
-    elif args.provider == "deepseek":
-        args.model = args.model if args.model != "mimo-v2.5-pro" else "deepseek-chat"
-        args.base_url = args.base_url if args.base_url != "https://token-plan-sgp.xiaomimimo.com/v1" else "https://api.deepseek.com/v1"
-    elif args.provider == "volcengine-plan":
-        args.model = "minimax-m3"
-        args.base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
+    # Set defaults per provider from config (single source of truth)
+    from ingest.providers import get_provider
+    prov = get_provider(args.provider)
+    if args.model == "mimo-v2.5-pro":
+        args.model = prov["model"]
+    if args.base_url == "https://token-plan-sgp.xiaomimimo.com/v1":
+        args.base_url = prov["base_url"]
 
     queue = TaskQueue(str(DB_PATH))
     queue.reset_stuck_tasks()

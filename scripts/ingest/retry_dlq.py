@@ -21,7 +21,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from ..timezone import TZ
+try:
+    from ..timezone import TZ
+except ImportError:
+    from timezone import TZ
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))

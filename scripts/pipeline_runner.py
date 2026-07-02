@@ -303,22 +303,22 @@ def step_sync_vault() -> bool:
         return False
 
     try:
-        # Sync raw/
+        # Sync raw/ — use bytes mode to survive non-UTF-8 filenames on exFAT
         result = subprocess.run(
             ["rsync", "-av", "--delete",
              str(RAW_DIR.parent) + "/", str(VAULT_DIR / "raw") + "/"],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, timeout=120,
         )
-        for line in result.stdout.splitlines()[-3:]:
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines()[-3:]:
             _log(f"  {line}")
 
         # Sync wiki/
         result = subprocess.run(
             ["rsync", "-av", "--delete",
              str(WIKI_DIR) + "/", str(VAULT_DIR / "wiki") + "/"],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, timeout=120,
         )
-        for line in result.stdout.splitlines()[-3:]:
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines()[-3:]:
             _log(f"  {line}")
 
         _log("  ✅ Vault sync complete")

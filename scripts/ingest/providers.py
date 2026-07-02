@@ -72,6 +72,14 @@ BUILTIN_PROVIDERS = {
         "auth_header": "Bearer",
         "key_profile": "deepseek",
     },
+    "zai": {
+        "base_url": "https://open.bigmodel.cn/api/coding/paas/v4",
+        "model": "glm-5.2",
+        "max_tokens": 131072,
+        "api": "openai",
+        "auth_header": "Bearer",
+        "key_profile": "zai",
+    },
     "emergent": {
         "base_url": "",
         "model": "openai/gpt-5.1",

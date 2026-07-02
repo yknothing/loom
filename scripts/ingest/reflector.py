@@ -32,7 +32,10 @@ from typing import Optional
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from ..timezone import TZ
+try:
+    from ..timezone import TZ
+except ImportError:
+    from timezone import TZ
 from ingest.prompts import REFLECT_SYSTEM_PROMPT, build_reflect_prompt
 from ingest.config import db_path, wiki_dir, data_dir
 

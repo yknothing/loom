@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from ..timezone import TZ
+try:
+    from ..timezone import TZ
+except ImportError:
+    from timezone import TZ
 
 
 def _default_queue_path() -> Path:

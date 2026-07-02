@@ -9,7 +9,10 @@ from pathlib import Path
 from datetime import date
 from typing import Tuple
 
-from ..timezone import TZ
+try:
+    from ..timezone import TZ
+except ImportError:
+    from timezone import TZ
 
 from .config import wiki_dir as _wiki_dir
 
