@@ -189,12 +189,14 @@ while true; do
 
             if [ "$provider" = "$DEFAULT_PROV" ] && [ "$provider_switched" = false ]; then
                 echo "  → Switching to fallback provider for next batch" | tee -a "$LOG"
-                # Determine fallback from config (kimi for mimo, mimo for kimi)
-                if [ "$DEFAULT_PROV" = "mimo" ]; then
-                    provider="kimi"
-                else
-                    provider="mimo"
-                fi
+                # Read fallback from config (supports config-driven fallback chain)
+                FALLBACK_PROV=$(python3 -c "
+import yaml
+p = '$LOOM_ROOT/config/loom.yml'
+d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
+print(d.get('providers', {}).get('fallback', 'deepseek'))
+" 2>/dev/null || echo "deepseek")
+                provider="$FALLBACK_PROV"
                 provider_switched=true
             else
                 cooldown_count=$((cooldown_count + 1))
