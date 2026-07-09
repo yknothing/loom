@@ -396,7 +396,7 @@ else
     warn "No JSONL log for today (pipeline_logger not integrated yet?)"
 fi
 # Check log rotation: warn if any log file > 50MB
-LARGEST_LOG=$(find "$JSONL_DIR" -name '*.log' -o -name '*.jsonl' -size +50000k 2>/dev/null | head -1)
+LARGEST_LOG=$(find "$JSONL_DIR" \( -name '*.log' -o -name '*.jsonl' \) -size +${MAX_SIZE_MB:-50}000k 2>/dev/null | head -1)
 if [ -n "$LARGEST_LOG" ]; then
     warn "Log file exceeds 50MB: $LARGEST_LOG (rotation needed)"
 fi

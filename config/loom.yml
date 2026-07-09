@@ -1,0 +1,87 @@
+data:
+  raw_dir: /Users/th/GitHub/TechLoom/raw
+  wiki_dir: /Users/th/GitHub/TechLoom/wiki
+  data_dir: /Users/th/GitHub/TechLoom/data
+  config_dir: /Users/th/GitHub/TechLoom/config
+db_path: /Users/th/GitHub/TechLoom/data/task-queue.db
+log_dir: /Users/th/GitHub/TechLoom/logs
+providers:
+  default: zai
+  fallback: sensenova-glm
+  sensenova:
+    base_url: https://token.sensenova.cn/v1
+    model: sensenova-6.7-flash-lite
+    max_tokens: 65536
+    api: openai
+    auth_header: Bearer
+    key_profile: sensenova
+    api_key: sk-APU6oFWYql2hNklFwFKeudWHM3poXnnV
+    rpm: 5
+  sensenova-glm:
+    base_url: https://token.sensenova.cn/v1
+    model: glm-5.2
+    max_tokens: 131072
+    api: openai
+    auth_header: Bearer
+    key_profile: sensenova
+    api_key: sk-APU6oFWYql2hNklFwFKeudWHM3poXnnV
+    rpm: 5
+  zai:
+    base_url: https://open.bigmodel.cn/api/coding/paas/v4
+    model: glm-5.2
+    max_tokens: 131072
+    api: openai
+    auth_header: Bearer
+    key_profile: zai
+    api_key: 0f912574633847a3abe62ad433e84dbf.M3Wv13j7t7Jmh61L
+    rpm: 10
+  volcengine-plan:
+    base_url: https://ark.cn-beijing.volces.com/api/coding/v3
+    model: minimax-m3
+    max_tokens: 32768
+    api: openai
+    auth_header: Bearer
+    key_profile: volcengine-plan
+    api_key: 11382fba-338c-4e06-a982-d21d241d10fe
+    rpm: 15
+  mimo:
+    model: mimo-v2.5-pro
+    max_tokens: 16384
+    rpm: 15
+  kimi:
+    model: kimi-for-coding
+    max_tokens: 32768
+    rpm: 15
+  sensenova-deepseek:
+    base_url: https://token.sensenova.cn/v1
+    model: deepseek-v4-flash
+    max_tokens: 131072
+    api: openai
+    auth_header: Bearer
+    key_profile: sensenova
+    api_key: sk-APU6oFWYql2hNklFwFKeudWHM3poXnnV
+    rpm: 5
+  deepseek:
+    model: deepseek-chat
+    max_tokens: 8192
+    rpm: 10
+pipeline:
+  timezone: Asia/Singapore
+  digest:
+    top_n: 10
+    min_quality: 0.4
+    lookback_days: 7
+  ingest:
+    workers: 1
+    max_batch: 200
+    max_retries: 5
+  reflector:
+    articles: 30
+    min_cluster_size: 2
+    min_tag_overlap: 2
+logging:
+  log_level: INFO
+  log_dir: /Users/th/GitHub/TechLoom/logs
+  retention_days: 30
+  max_file_size_mb: 50
+  rotation_count: 3
