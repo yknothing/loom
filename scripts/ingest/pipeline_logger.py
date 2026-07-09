@@ -38,7 +38,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import sys
 import threading
 from contextlib import contextmanager
