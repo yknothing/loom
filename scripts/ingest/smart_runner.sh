@@ -18,6 +18,20 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOOM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$LOOM_ROOT"
 
+# ── Concurrency guard (PID lock) ─────────────────────────────
+# Prevent multiple smart_runner instances from competing for the same queue
+LOCK_FILE="/tmp/loom-smart-runner.lock"
+if [ -f "$LOCK_FILE" ]; then
+    OLD_PID=$(cat "$LOCK_FILE" 2>/dev/null)
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        echo "⛔ Smart Runner already running (PID $OLD_PID). Exiting."
+        exit 0
+    fi
+    rm -f "$LOCK_FILE"
+fi
+echo $$ > "$LOCK_FILE"
+trap 'rm -f "$LOCK_FILE"' EXIT
+
 # ── Config from loom.yml ─────────────────────────────────────
 DB=$(python3 -c "
 import yaml, sys

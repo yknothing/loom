@@ -469,7 +469,25 @@ def _reset_stuck_tasks():
 
 
 def _write_pid():
+    """Write PID file, refusing to start if another pipeline is running."""
+    if PID_FILE.exists():
+        try:
+            old_pid = int(PID_FILE.read_text().strip())
+            if old_pid != os.getpid() and _pid_alive(old_pid):
+                _log(f"⛔ Another pipeline is already running (PID {old_pid}). Refusing to start.")
+                sys.exit(0)
+        except (ValueError, ProcessLookupError):
+            pass  # Stale or invalid PID file
     PID_FILE.write_text(str(os.getpid()))
+
+
+def _pid_alive(pid: int) -> bool:
+    """Check if a process is alive."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
 
 
 def _remove_pid():
