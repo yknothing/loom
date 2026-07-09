@@ -190,6 +190,18 @@ def main():
     fail_count = 0
     max_articles = args.max if args.max > 0 else pending
 
+    # Structured logging integration
+    try:
+        from ingest.pipeline_logger import log_event, log_context
+    except ImportError:
+        log_event = lambda *a, **k: None
+        log_context = lambda **k: __import__("contextlib").nullcontext()
+
+    log_event("ingest_batch_start", level="INFO",
+              provider=args.provider, model=args.model,
+              batch_size=max_articles, pending_total=pending,
+              rpm_limit=args.rpm)
+
     if args.workers == 1:
         # --- Serial mode with delay ---
         from ingest.rate_limiter import RateLimiter
@@ -214,11 +226,22 @@ def main():
                 done_count += 1
                 print(f"  ✅ [{initial_done + done_count}] {result['title']} "
                       f"({result['latency']:.0f}ms, {result['tokens']}tok)")
+                log_event("ingest_task_complete", level="INFO",
+                          task_id=result.get('task_id'),
+                          title=result.get('title','')[:80],
+                          duration_ms=result.get('latency',0),
+                          tokens=result.get('tokens',''),
+                          provider=args.provider, model=args.model)
             else:
                 fail_count += 1
                 print(f"  ❌ [{initial_done + done_count + fail_count}] "
                       f"{result['title']}")
                 print(f"      → {result.get('error', '?')[:120]}")
+                log_event("ingest_task_failed", level="ERROR",
+                          task_id=result.get('task_id'),
+                          title=result.get('title','')[:80],
+                          error=result.get('error','')[:200],
+                          provider=args.provider, model=args.model)
 
             if done_count + fail_count >= max_articles:
                 break
@@ -309,6 +332,13 @@ def main():
     rate = (done_count + fail_count) / (elapsed / 60) if elapsed > 60 else 0
     print(f"\n🏁 Done: {done_count} | Failed: {fail_count} | "
           f"Elapsed: {elapsed/60:.1f}min | Rate: {rate:.1f}/min")
+
+    log_event("ingest_batch_complete", level="INFO",
+              processed=done_count + fail_count, succeeded=done_count,
+              failed=fail_count, elapsed_min=round(elapsed/60, 1),
+              rate_per_min=round(rate, 1),
+              provider=args.provider, model=args.model,
+              shutdown_reason="sigterm" if _shutdown_requested else "complete")
 
     if fail_count > 0:
         print(f"⚠️  {fail_count} failures logged. Run --errors for details.")

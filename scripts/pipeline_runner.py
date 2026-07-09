@@ -62,6 +62,12 @@ def _handle_signal(signum, frame):
     name = signal.Signals(signum).name
     _log(f"⚠️  Received {name} — graceful shutdown in progress...")
     _shutdown_requested = True
+    try:
+        from ingest.pipeline_logger import log_event
+        log_event("pipeline_shutdown", level="CRITICAL",
+                  reason=name, run_id=RUN_ID)
+    except ImportError:
+        pass
 
 
 signal.signal(signal.SIGTERM, _handle_signal)
@@ -504,6 +510,12 @@ def run_pipeline(resume: bool = False, single_step: str = None):
     _ensure_pipeline_state_table()
     _write_pid()
 
+    # Initialize structured logging
+    try:
+        from ingest.pipeline_logger import log_event as _ple
+    except ImportError:
+        _ple = lambda *a, **k: None
+
     try:
         _log_header(f"Cognitive Flywheel Pipeline — {RUN_ID}")
         _log(f"PID: {os.getpid()} | Log: {PIPELINE_LOG}")
@@ -516,6 +528,10 @@ def run_pipeline(resume: bool = False, single_step: str = None):
         before_pending = _count_status("pending")
         before_done = _count_status("done")
         before_raw = len(list(RAW_DIR.glob("*.md"))) if RAW_DIR.exists() else 0
+
+        _ple("pipeline_start", level="INFO",
+             run_id=RUN_ID, pid=os.getpid(),
+             pending=before_pending, done=before_done, raw_files=before_raw)
         _log(f"Pre-flight: raw={before_raw} | DB: done={before_done}, "
              f"pending={before_pending}")
 

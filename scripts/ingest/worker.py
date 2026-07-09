@@ -25,6 +25,13 @@ import urllib.request
 import urllib.error
 from typing import Optional
 
+# Structured audit logging (P0 2026-07-08 incident: undiagnosable rate limits)
+try:
+    from .pipeline_logger import log_event as _log_event
+except ImportError:
+    def _log_event(event_name, level="INFO", **fields):
+        pass  # No-op fallback when pipeline_logger not available
+
 from .prompts import (
     SYSTEM_PROMPT,
     ANALYSIS_SYSTEM_PROMPT,
@@ -244,6 +251,10 @@ def _single_llm_call(
             content = re.sub(r"\n?```\s*$", "", content)
             content = content.strip()
 
+            _log_event("llm_call_complete", level="DEBUG",
+                       model=model, input_tokens=inp, output_tokens=out,
+                       latency_ms=latency_ms, content_len=len(content))
+
             return {
                 "success": True,
                 "content": content,
@@ -302,6 +313,11 @@ def _single_llm_call(
                     "backoff_seconds": round(wait, 1),
                     "latency_ms": elapsed_ms,
                 })
+                _log_event("rate_limit_hit", level="WARNING",
+                           model=model, http_status=429,
+                           provider_error=rl_detail,
+                           retry_attempt=attempt + 1,
+                           backoff_seconds=round(wait, 1))
                 time.sleep(wait)
                 continue
             elif e.code >= 500 and attempt < max_retries:
