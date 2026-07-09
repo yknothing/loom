@@ -285,8 +285,23 @@ def _single_llm_call(
 
             if e.code == 429 and attempt < max_retries:
                 wait = min(30 * (attempt + 1), 120) * (0.5 + random.random())
-                print(f"    ⚠️ 429 rate limit → retry in {wait:.0f}s "
+                # Parse provider-specific rate limit details from response body
+                rl_detail = body_text[:200]
+                try:
+                    err_json = json.loads(body_text)
+                    err_obj = err_json.get('error', err_json)
+                    rl_detail = f"code={err_obj.get('code','?')} msg={err_obj.get('message','?')}"
+                except (json.JSONDecodeError, TypeError):
+                    pass
+                print(f"    ⚠️ 429 rate limit ({rl_detail}) → retry in {wait:.0f}s "
                       f"({attempt+2}/{max_retries+1})")
+                error_log.append({
+                    "attempt": attempt + 1, "phase": "rate_limit",
+                    "error_type": "HTTP_429",
+                    "provider_error": rl_detail,
+                    "backoff_seconds": round(wait, 1),
+                    "latency_ms": elapsed_ms,
+                })
                 time.sleep(wait)
                 continue
             elif e.code >= 500 and attempt < max_retries:

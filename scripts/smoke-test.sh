@@ -361,6 +361,47 @@ else
 fi
 echo ""
 
+# 7. Structured log health (JSONL audit trail)
+echo "── Log Audit ──"
+JSONL_DIR=$(python3 -c "
+import yaml
+p = '$LOOM_ROOT/config/loom.yml'
+d = yaml.safe_load(open(p))
+print(d.get('log_dir', '/Users/th/GitHub/TechLoom/logs'))
+" 2>/dev/null || echo "/Users/th/GitHub/TechLoom/logs")
+TODAY_JSONL="$JSONL_DIR/pipeline-$(date '+%Y%m%d').jsonl"
+if [ -f "$TODAY_JSONL" ]; then
+    LINE_COUNT=$(wc -l < "$TODAY_JSONL" | tr -d ' ')
+    pass "Today's JSONL log exists ($LINE_COUNT entries)"
+    # Verify last 10 lines are valid JSON
+    BAD_JSON=$(tail -10 "$TODAY_JSONL" | python3 -c "
+import sys, json
+bad = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        json.loads(line)
+    except:
+        bad += 1
+print(bad)
+" 2>/dev/null || echo "10")
+    if [ "$BAD_JSON" = "0" ]; then
+        pass "JSONL entries valid (last 10 lines)"
+    else
+        fail "JSONL has $BAD_JSON malformed entries in last 10 lines"
+    fi
+else
+    warn "No JSONL log for today (pipeline_logger not integrated yet?)"
+fi
+# Check log rotation: warn if any log file > 50MB
+LARGEST_LOG=$(find "$JSONL_DIR" -name '*.log' -o -name '*.jsonl' -size +50000k 2>/dev/null | head -1)
+if [ -n "$LARGEST_LOG" ]; then
+    warn "Log file exceeds 50MB: $LARGEST_LOG (rotation needed)"
+fi
+echo ""
+
 # Summary
 echo "──────────────────────────────"
 if [ "$FAILURES" -eq 0 ] && [ "$WARNINGS" -eq 0 ]; then

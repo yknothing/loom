@@ -67,6 +67,19 @@ d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
 print(d.get('providers', {}).get('default', 'mimo'))
 " 2>/dev/null || echo "mimo")
 
+# Read per-provider RPM from config (critical for avoiding rate limits)
+get_provider_rpm() {
+    local prov="$1"
+    python3 -c "
+import yaml
+p = '$LOOM_ROOT/config/loom.yml'
+d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
+provs = d.get('providers', {})
+prov_cfg = provs.get('$prov', {})
+print(prov_cfg.get('rpm', 10))
+" 2>/dev/null || echo "10"
+}
+
 # ── Circuit breaker parameters ───────────────────────────────
 # Switch provider when batch failure rate exceeds threshold
 FAIL_THRESHOLD=0.5    # >50% failure rate triggers evaluation
@@ -144,8 +157,13 @@ run_batch() {
     # parallel_runner may exit non-zero on partial failures — we still need counts
     local tmp_out
     tmp_out=$(mktemp)
+    local prov_rpm
+    prov_rpm=$(get_provider_rpm "$prov")
+    echo "  📐 Rate limit: ${prov_rpm} RPM (from config)" | tee -a "$LOG" >&2
+
     python3 -u -m scripts.ingest.parallel_runner \
         --provider "$prov" \
+        --rpm "$prov_rpm" \
         --delay "$DELAY" \
         --max-retries "$MAX_RETRIES" \
         --max "$batch" \
