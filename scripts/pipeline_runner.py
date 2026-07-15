@@ -15,6 +15,13 @@ Usage:
     python3 scripts/pipeline_runner.py              # Full pipeline
     python3 scripts/pipeline_runner.py --resume     # Resume from last checkpoint
     python3 scripts/pipeline_runner.py --step digest # Run single step
+    python3 scripts/pipeline_runner.py --daemon     # Fork daemon + return immediately
+    python3 scripts/pipeline_runner.py --status     # Poll daemon state → JSON
+    python3 scripts/pipeline_runner.py --kill       # SIGTERM the daemon
+
+Daemon mode: double-fork → setsid → runs pipeline independently.
+The daemon is immune to exec timeout in the agent session.
+Use --status to poll and --kill to control.
 """
 
 import argparse
@@ -499,6 +506,200 @@ def _pid_alive(pid: int) -> bool:
 def _remove_pid():
     if PID_FILE.exists():
         PID_FILE.unlink(missing_ok=True)
+    if DAEMON_PID_FILE.exists():
+        DAEMON_PID_FILE.unlink(missing_ok=True)
+
+
+# ── Daemon infrastructure ────────────────────────────────────
+
+DAEMON_PID_FILE = Path("/tmp/loom-pipeline-daemon.pid")
+DAEMON_LOG_FILE = Path("/tmp/loom-pipeline-daemon.log")
+
+
+def _daemonize(run_id: str):
+    """Double-fork daemonization. Returns immediately in the parent;
+    the grandchild becomes a session leader and runs the pipeline."""
+    # Fork 1: exit the original parent so the caller gets 0 return quickly.
+    pid1 = os.fork()
+    if pid1 > 0:
+        # Original caller — write grandchild PID once it's ready, then return.
+        # The child writes its PID after fork 2.
+        _wait_for_daemon_pid()
+        return False  # caller: daemon is now running
+
+    # Child 1 (after fork 1)
+    # Become session leader
+    os.setsid()
+
+    # Fork 2: the grandchild is the real daemon (not a session leader,
+    # so it can never re-acquire a controlling terminal).
+    pid2 = os.fork()
+    if pid2 > 0:
+        # Child 1 writes the grandchild PID and exits.
+        DAEMON_PID_FILE.write_text(str(pid2) + "\n" + run_id)
+        os._exit(0)
+
+    # Grandchild (daemon)
+    # Redirect stdio to the daemon log file
+    daemon_log_fd = os.open(
+        str(DAEMON_LOG_FILE),
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644,
+    )
+    os.dup2(daemon_log_fd, sys.stdout.fileno())
+    os.dup2(daemon_log_fd, sys.stderr.fileno())
+    os.close(daemon_log_fd)
+
+    # Close stdin
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, sys.stdin.fileno())
+    os.close(devnull)
+
+    # Set umask and working directory
+    os.umask(0o022)
+    os.chdir("/")
+
+    return True  # daemon: go run the pipeline
+
+
+def _wait_for_daemon_pid(timeout: float = 5.0):
+    """Poll DAEMON_PID_FILE until it appears (written by fork-2 child)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if DAEMON_PID_FILE.exists():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"Daemon PID file not written within {timeout}s")
+
+
+def _status_json() -> str:
+    """Return JSON status block for the daemon (--status).
+
+    Keys:
+      alive: bool
+      pid: int|null
+      run_id: str|null
+      state: "starting"|"running"|"completed"|"dead"|"not_found"
+      steps: dict (from pipeline_state table)
+      log_tail: last 20 lines of daemon log
+      log_file: path to daemon log
+    """
+    result = {
+        "alive": False,
+        "pid": None,
+        "run_id": None,
+        "state": "not_found",
+        "steps": {},
+        "log_tail": [],
+        "log_file": str(DAEMON_LOG_FILE),
+    }
+
+    if not DAEMON_PID_FILE.exists():
+        result["state"] = "not_found"
+        # Check if there's a recently completed run in pipeline_state
+        result["steps"] = _get_last_pipeline_state()
+        return json.dumps(result, indent=2)
+
+    content = DAEMON_PID_FILE.read_text().strip().split("\n", 1)
+    pid = int(content[0])
+    run_id = content[1] if len(content) > 1 else None
+    result["pid"] = pid
+    result["run_id"] = run_id
+
+    if _pid_alive(pid):
+        result["alive"] = True
+        result["state"] = "running"
+    else:
+        result["state"] = "dead"
+        # Check if daemon died before checkpointing (crash-on-start)
+        if not _get_pipeline_state_for_run(run_id):
+            result["state"] = "crashed"
+            # Include crash tail for diagnostics
+            if DAEMON_LOG_FILE.exists():
+                crash_lines = DAEMON_LOG_FILE.read_text(errors="replace").splitlines()
+                result["crash_tail"] = crash_lines[-30:]
+
+    # Read pipeline_state for this run
+    result["steps"] = _get_pipeline_state_for_run(run_id)
+
+    # Determine overall completion
+    steps = result["steps"]
+    if steps:
+        all_done = all(
+            s.get("status") == "completed"
+            for s in steps.values()
+        )
+        if all_done:
+            result["state"] = "completed"
+
+    # Tail the log
+    if DAEMON_LOG_FILE.exists():
+        lines = DAEMON_LOG_FILE.read_text(errors="replace").splitlines()
+        result["log_tail"] = lines[-20:]
+
+    return json.dumps(result, indent=2)
+
+
+def _kill_daemon() -> dict:
+    """SIGTERM the daemon, return result dict."""
+    if not DAEMON_PID_FILE.exists():
+        return {"killed": False, "reason": "no pid file"}
+
+    content = DAEMON_PID_FILE.read_text().strip().split("\n", 1)
+    pid = int(content[0])
+
+    if not _pid_alive(pid):
+        DAEMON_PID_FILE.unlink(missing_ok=True)
+        return {"killed": False, "reason": f"pid {pid} already dead"}
+
+    os.kill(pid, signal.SIGTERM)
+    # Wait up to 10s for graceful shutdown
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            DAEMON_PID_FILE.unlink(missing_ok=True)
+            return {"killed": True, "pid": pid}
+        time.sleep(0.2)
+
+    # Force kill if still alive
+    try:
+        os.kill(pid, signal.SIGKILL)
+        DAEMON_PID_FILE.unlink(missing_ok=True)
+        return {"killed": True, "pid": pid, "forced": True}
+    except ProcessLookupError:
+        DAEMON_PID_FILE.unlink(missing_ok=True)
+        return {"killed": True, "pid": pid}
+
+
+def _get_pipeline_state_for_run(run_id: str) -> dict:
+    """Get all pipeline_state rows for a given run_id."""
+    if not run_id:
+        return {}
+    conn = sqlite3.connect(str(DB_PATH))
+    rows = conn.execute("""
+        SELECT step, status, started_at, completed_at, error
+        FROM pipeline_state WHERE run_id = ?
+        ORDER BY started_at
+    """, (run_id,)).fetchall()
+    conn.close()
+    return {
+        r[0]: {"status": r[1], "started_at": r[2], "completed_at": r[3], "error": r[4]}
+        for r in rows
+    }
+
+
+def _get_last_pipeline_state() -> dict:
+    """Get steps from the most recent completed run."""
+    conn = sqlite3.connect(str(DB_PATH))
+    # Find the most recent run_id with at least one completed step
+    row = conn.execute("""
+        SELECT run_id FROM pipeline_state
+        WHERE completed_at IS NOT NULL
+        ORDER BY completed_at DESC LIMIT 1
+    """).fetchone()
+    conn.close()
+    if row:
+        return _get_pipeline_state_for_run(row[0])
+    return {}
 
 
 # ── Main ──────────────────────────────────────────────────────
@@ -650,12 +851,57 @@ def main():
     parser = argparse.ArgumentParser(
         description="Resilient Cognitive Flywheel Pipeline Runner"
     )
+    parser.add_argument("--daemon", action="store_true",
+                        help="Double-fork daemon: start pipeline in background, return immediately")
+    parser.add_argument("--status", action="store_true",
+                        help="Poll daemon state and print JSON status")
+    parser.add_argument("--kill", action="store_true",
+                        help="SIGTERM the running daemon")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from last checkpoint")
     parser.add_argument("--step", type=str, default=None,
                         help="Run a single step (fetch|enqueue|ingest|sync|digest)")
     args = parser.parse_args()
 
+    # ── Daemon control commands (fast, no pipeline execution) ──
+    if args.status:
+        print(_status_json())
+        return
+
+    if args.kill:
+        result = _kill_daemon()
+        print(json.dumps(result))
+        return
+
+    # ── Daemon mode: fork and return immediately ──
+    if args.daemon:
+        # Block if daemon already running (before fork)
+        if DAEMON_PID_FILE.exists():
+            try:
+                old_pid = int(DAEMON_PID_FILE.read_text().strip().split("\n", 1)[0])
+                if old_pid != os.getpid() and _pid_alive(old_pid):
+                    print(json.dumps({"error": f"Daemon already running (PID {old_pid}). Use --kill to stop it."}))
+                    sys.exit(1)
+            except (ValueError, IndexError):
+                DAEMON_PID_FILE.unlink(missing_ok=True)
+
+        if _daemonize(RUN_ID):
+            # We are the daemon (grandchild). Run the pipeline normally.
+            # But first, update the PID_FILE to point to the daemon's PID
+            # so _remove_pid() cleans up correctly.
+            PID_FILE.write_text(str(os.getpid()))
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            exit_code = run_pipeline(resume=args.resume, single_step=args.step)
+            # Clean up daemon PID file
+            DAEMON_PID_FILE.unlink(missing_ok=True)
+            os._exit(exit_code)
+        else:
+            # We are the original caller — daemon is running, print the PID info
+            content = DAEMON_PID_FILE.read_text().strip().split("\n", 1)
+            print(json.dumps({"daemon_pid": int(content[0]), "run_id": content[1] if len(content) > 1 else None}))
+            return
+
+    # ── Normal foreground execution ──
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     sys.exit(run_pipeline(resume=args.resume, single_step=args.step))
 
