@@ -71,20 +71,20 @@ class TestLogRotation:
             assert (tmp_path / "daemon.log.2").read_text() == "old backup 1"
 
     def test_rotation_deletes_oldest_backup(self, tmp_path):
-        """When .3 already exists, it should be deleted (keep only 3 backups)."""
+        """When max backups exceeded, oldest should be deleted (keep only 20)."""
         import pipeline_runner as pr
 
         log_file = tmp_path / "daemon.log"
-        backup3 = tmp_path / "daemon.log.3"
+        backup21 = tmp_path / "daemon.log.21"
 
         log_file.write_text("x" * (6 * 1024 * 1024))
-        backup3.write_text("should be deleted")
+        backup21.write_text("should be deleted")
 
         with patch.object(pr, 'DAEMON_LOG_FILE', log_file):
             pr._rotate_daemon_log()
 
-            # .4 should never exist
-            assert not (tmp_path / "daemon.log.4").exists()
+            # .22 should never exist (max 20 backups)
+            assert not (tmp_path / "daemon.log.22").exists()
 
     def test_no_rotation_when_log_small(self, tmp_path):
         """If log file is small, no rotation should happen."""
@@ -107,6 +107,58 @@ class TestLogRotation:
         with patch.object(pr, 'DAEMON_LOG_FILE', log_file):
             # Should not raise
             pr._rotate_daemon_log()
+
+    def test_max_log_backups_is_20(self):
+        """Q1: _MAX_LOG_BACKUPS should be 20 (~100MB total at 5MB each)."""
+        import pipeline_runner as pr
+        assert pr._MAX_LOG_BACKUPS == 20, \
+            f"Expected 20 backups (~100MB), got {pr._MAX_LOG_BACKUPS}"
+
+    def test_max_log_bytes_is_5mb(self):
+        """Q1: Each log file should max at 5MB."""
+        import pipeline_runner as pr
+        assert pr._MAX_LOG_BYTES == 5 * 1024 * 1024, \
+            f"Expected 5MB per file, got {pr._MAX_LOG_BYTES}"
+
+    def test_rotation_keeps_20_backups(self, tmp_path):
+        """Q1: Rotation should maintain up to 20 backup files."""
+        import pipeline_runner as pr
+
+        log_file = tmp_path / "daemon.log"
+        log_file.write_text("x" * (6 * 1024 * 1024))  # > 5MB
+
+        # Pre-create some backups
+        for i in range(1, 16):
+            (tmp_path / f"daemon.log.{i}").write_text(f"backup {i}")
+
+        with patch.object(pr, 'DAEMON_LOG_FILE', log_file):
+            pr._rotate_daemon_log()
+
+            # .1 should exist (rotated current)
+            assert (tmp_path / "daemon.log.1").exists()
+            # .16 should exist (shifted from .15)
+            assert (tmp_path / "daemon.log.16").exists()
+            # .17+ should NOT exist
+            assert not (tmp_path / "daemon.log.17").exists()
+
+    def test_rotation_deletes_beyond_20(self, tmp_path):
+        """Q1: Files beyond .20 should be deleted during rotation."""
+        import pipeline_runner as pr
+
+        log_file = tmp_path / "daemon.log"
+        log_file.write_text("x" * (6 * 1024 * 1024))
+
+        # Pre-create .20 — it should be shifted to .21 then deleted
+        # Actually with 20 backups: shift range is 19→20, ..., 1→2, current→1
+        # .20 gets deleted (would become .21, but range only goes to 20)
+        old_20 = tmp_path / "daemon.log.20"
+        old_20.write_text("ancient backup")
+
+        with patch.object(pr, 'DAEMON_LOG_FILE', log_file):
+            pr._rotate_daemon_log()
+
+            # .21 must never exist
+            assert not (tmp_path / "daemon.log.21").exists()
 
 
 # ────────────────────────────────────────────
@@ -231,7 +283,7 @@ class TestStatusLogFiltering:
             assert "20260715-070000" not in log_text
 
     def test_fallback_when_no_run_id(self, tmp_path):
-        """When run_id is None, show last 20 lines (backward compat)."""
+        """When run_id is None, show last 30 lines (backward compat)."""
         import pipeline_runner as pr
 
         pid_file = tmp_path / "daemon.pid"
@@ -240,7 +292,7 @@ class TestStatusLogFiltering:
         # PID file with no run_id
         pid_file.write_text(f"{os.getpid()}\n")
 
-        lines = [f"[09:00:{i:02d}] line {i}" for i in range(25)]
+        lines = [f"[09:00:{i:02d}] line {i}" for i in range(35)]
         log_file.write_text("\n".join(lines))
 
         with patch.object(pr, 'DAEMON_PID_FILE', pid_file), \
@@ -249,9 +301,9 @@ class TestStatusLogFiltering:
              patch.object(pr, '_pid_alive', return_value=True):
             status = json.loads(pr._status_json())
 
-            # Should show last 20 lines
-            assert len(status["log_tail"]) == 20
-            assert "line 24" in status["log_tail"][-1]
+            # Should show last 30 lines
+            assert len(status["log_tail"]) == 30
+            assert "line 34" in status["log_tail"][-1]
 
     def test_status_works_when_no_daemon_ever_ran(self, tmp_path):
         """--status should work gracefully when no PID file exists."""
@@ -286,6 +338,165 @@ class TestStatusLogFiltering:
             status = json.loads(pr._status_json())
 
             assert status["log_tail"] == []
+
+
+# ────────────────────────────────────────────
+# Q3: Agent-Friendly Structured Logging
+# ────────────────────────────────────────────
+
+class TestStructuredLogging:
+    """Verify _log output uses structured tags for agent consumption."""
+
+    def test_log_step_emits_step_tag(self, tmp_path, monkeypatch):
+        """_log_step should emit [STEP:name/total] tag."""
+        import pipeline_runner as pr
+
+        captured = []
+        monkeypatch.setattr(pr, '_log', lambda msg: captured.append(msg))
+        pr._log_step(2, 5, "Enqueue New Files")
+
+        # Should contain a structured tag
+        step_calls = [c for c in captured if '[STEP:' in c]
+        assert len(step_calls) >= 1, \
+            f"_log_step should emit [STEP:...] tag, got: {captured}"
+        assert 'enqueue' in step_calls[0].lower() or 'Enqueue' in step_calls[0]
+
+    def test_log_done_emits_done_tag(self, tmp_path, monkeypatch):
+        """_log_done should emit [DONE:step] tag with key=value data."""
+        import pipeline_runner as pr
+
+        captured = []
+        monkeypatch.setattr(pr, '_log', lambda msg: captured.append(msg))
+        pr._log_done('fetch', raw_files=120, new=5)
+
+        done_calls = [c for c in captured if '[DONE:' in c]
+        assert len(done_calls) >= 1, \
+            f"_log_done should emit [DONE:...] tag, got: {captured}"
+        assert 'fetch' in done_calls[0]
+
+    def test_log_warn_emits_warn_tag(self, tmp_path, monkeypatch):
+        """_log_warn should emit [WARN:step] tag."""
+        import pipeline_runner as pr
+
+        captured = []
+        monkeypatch.setattr(pr, '_log', lambda msg: captured.append(msg))
+        pr._log_warn('ingest', 'timeout', partial='3/10')
+
+        warn_calls = [c for c in captured if '[WARN:' in c]
+        assert len(warn_calls) >= 1, \
+            f"_log_warn should emit [WARN:...] tag, got: {captured}"
+        assert 'ingest' in warn_calls[0]
+
+    def test_log_error_emits_error_tag(self, tmp_path, monkeypatch):
+        """_log_error should emit [ERROR:step] tag."""
+        import pipeline_runner as pr
+
+        captured = []
+        monkeypatch.setattr(pr, '_log', lambda msg: captured.append(msg))
+        pr._log_error('digest', 'LLM timeout', rc=1)
+
+        error_calls = [c for c in captured if '[ERROR:' in c]
+        assert len(error_calls) >= 1, \
+            f"_log_error should emit [ERROR:...] tag, got: {captured}"
+        assert 'digest' in error_calls[0]
+
+
+class TestStatusSummary:
+    """Verify --status includes summary and log_tail_compact fields."""
+
+    def test_status_includes_summary_field(self, tmp_path):
+        """--status JSON should include a 'summary' field."""
+        import pipeline_runner as pr
+
+        pid_file = tmp_path / "daemon.pid"
+        log_file = tmp_path / "daemon.log"
+
+        pid_file.write_text(f"{os.getpid()}\n20260715-080000")
+        log_file.write_text("[09:00:00] [STEP:fetch/5] Fetch RSS Feeds\n")
+
+        with patch.object(pr, 'DAEMON_PID_FILE', pid_file), \
+             patch.object(pr, 'DAEMON_LOG_FILE', log_file), \
+             patch.object(pr, 'DB_PATH', tmp_path / "fake.db"), \
+             patch.object(pr, '_pid_alive', return_value=True):
+            status = json.loads(pr._status_json())
+
+            assert "summary" in status, \
+                "status JSON must include 'summary' field"
+            assert isinstance(status["summary"], str)
+            assert len(status["summary"]) > 0
+
+    def test_status_summary_reflects_steps(self, tmp_path):
+        """summary should encode step states: e.g. 'fetch=ok ingest=running'."""
+        import pipeline_runner as pr
+
+        pid_file = tmp_path / "daemon.pid"
+        log_file = tmp_path / "daemon.log"
+
+        pid_file.write_text(f"{os.getpid()}\n20260715-080000")
+        log_file.write_text("")
+
+        # Mock steps data
+        mock_steps = {
+            "fetch": {"status": "completed", "started_at": "x", "completed_at": "y", "error": None},
+            "enqueue": {"status": "completed", "started_at": "x", "completed_at": "y", "error": None},
+            "ingest": {"status": "running", "started_at": "x", "completed_at": None, "error": None},
+        }
+
+        with patch.object(pr, 'DAEMON_PID_FILE', pid_file), \
+             patch.object(pr, 'DAEMON_LOG_FILE', log_file), \
+             patch.object(pr, 'DB_PATH', tmp_path / "fake.db"), \
+             patch.object(pr, '_pid_alive', return_value=True), \
+             patch.object(pr, '_get_pipeline_state_for_run', return_value=mock_steps):
+            status = json.loads(pr._status_json())
+
+            summary = status["summary"]
+            assert "fetch=ok" in summary or "fetch=completed" in summary.lower()
+            assert "ingest=running" in summary.lower()
+
+    def test_status_includes_log_tail_compact(self, tmp_path):
+        """--status should include log_tail_compact with only tagged lines."""
+        import pipeline_runner as pr
+
+        pid_file = tmp_path / "daemon.pid"
+        log_file = tmp_path / "daemon.log"
+
+        pid_file.write_text(f"{os.getpid()}\n20260715-080000")
+        log_file.write_text(
+            "[09:00:00] [STEP:fetch/5] Fetch RSS Feeds\n"
+            "[09:00:05]   Fetching feed: Hacker News\n"
+            "[09:00:10]   Fetching feed: ArsTechnica\n"
+            "[09:00:15] [DONE:fetch] raw_files=120 new=5\n"
+            "[09:00:20] [STEP:enqueue/5] Enqueue\n"
+            "[09:00:25]   Found 120 raw files\n"
+            "[09:00:30] [DONE:enqueue] added=5 pending=5\n"
+        )
+
+        with patch.object(pr, 'DAEMON_PID_FILE', pid_file), \
+             patch.object(pr, 'DAEMON_LOG_FILE', log_file), \
+             patch.object(pr, 'DB_PATH', tmp_path / "fake.db"), \
+             patch.object(pr, '_pid_alive', return_value=True):
+            status = json.loads(pr._status_json())
+
+            assert "log_tail_compact" in status, \
+                "status JSON must include 'log_tail_compact'"
+            compact = status["log_tail_compact"]
+            # Should only include tagged lines (STEP, DONE, WARN, ERROR)
+            assert len(compact) == 4, \
+                f"Expected 4 tagged lines, got {len(compact)}: {compact}"
+            for line in compact:
+                assert any(tag in line for tag in ['[STEP:', '[DONE:', '[WARN:', '[ERROR:']), \
+                    f"Compact line should be tagged: {line}"
+
+    def test_status_summary_when_not_found(self, tmp_path):
+        """summary should be informative even when no daemon has run."""
+        import pipeline_runner as pr
+
+        with patch.object(pr, 'DAEMON_PID_FILE', tmp_path / "nope.pid"), \
+             patch.object(pr, 'DAEMON_LOG_FILE', tmp_path / "nope.log"), \
+             patch.object(pr, 'DB_PATH', tmp_path / "fake.db"):
+            status = json.loads(pr._status_json())
+            assert "summary" in status
+            assert "not_found" in status["summary"] or "no daemon" in status["summary"].lower()
 
 
 # ────────────────────────────────────────────

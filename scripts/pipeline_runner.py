@@ -83,12 +83,27 @@ signal.signal(signal.SIGINT, _handle_signal)
 
 # ── Logging ───────────────────────────────────────────────────
 
+# Structured tag patterns for agent-parseable logs:
+#   [STEP:step_name/total] — step transition
+#   [DONE:step_name] key=val … — step completion
+#   [WARN:step_name] reason key=val … — warning
+#   [ERROR:step_name] reason key=val … — error
+import re as _re
+
+_TAG_RE = _re.compile(r'\[(?:STEP|DONE|WARN|ERROR):')
+
+
 def _log(msg: str):
     ts = TZ.now_display().strftime("%H:%M:%S")
     line = f"[{ts}] {msg}"
     print(line, flush=True)
     with open(PIPELINE_LOG, "a") as f:
         f.write(line + "\n")
+
+
+def _fmt_kv(**kwargs) -> str:
+    """Format key=value pairs for structured log tags."""
+    return " ".join(f"{k}={v}" for k, v in kwargs.items() if v is not None)
 
 
 def _log_header(msg: str):
@@ -98,9 +113,40 @@ def _log_header(msg: str):
     _log("=" * 56)
 
 
+# Step name lookup for structured tags
+_STEP_NAMES = {1: "fetch", 2: "enqueue", 3: "ingest", 4: "sync", 5: "digest"}
+
+
 def _log_step(step_num: int, total: int, name: str):
+    """Log a step transition with a structured [STEP:step_name/total] tag."""
+    step_key = _STEP_NAMES.get(step_num, name.lower().split()[0])
     _log("")
     _log(f"── Step {step_num}/{total}: {name} ──")
+    _log(f"[STEP:{step_key}/{total}] {name}")
+
+
+def _log_done(step: str, **kwargs):
+    """Log step completion with [DONE:step] tag and key=value data."""
+    kv = _fmt_kv(**kwargs)
+    _log(f"[DONE:{step}] {kv}")
+
+
+def _log_warn(step: str, reason: str, **kwargs):
+    """Log a warning with [WARN:step] tag and key=value data."""
+    kv = _fmt_kv(**kwargs)
+    parts = [f"[WARN:{step}]", reason]
+    if kv:
+        parts.append(kv)
+    _log(" ".join(parts))
+
+
+def _log_error(step: str, reason: str, **kwargs):
+    """Log an error with [ERROR:step] tag and key=value data."""
+    kv = _fmt_kv(**kwargs)
+    parts = [f"[ERROR:{step}]", reason]
+    if kv:
+        parts.append(kv)
+    _log(" ".join(parts))
 
 
 # ── Checkpoint management ─────────────────────────────────────
@@ -515,16 +561,17 @@ def _remove_pid():
 DAEMON_PID_FILE = Path("/tmp/loom-pipeline-daemon.pid")
 DAEMON_LOG_FILE = Path("/tmp/loom-pipeline-daemon.log")
 
-# Max daemon log size before rotation (5 MB)
+# Max daemon log size: 5 MB per file, 20 backups → ~100 MB total ceiling
 _MAX_LOG_BYTES = 5 * 1024 * 1024
-_MAX_LOG_BACKUPS = 3
+_MAX_LOG_BACKUPS = 20
 
 
 def _rotate_daemon_log():
     """Rotate daemon log if it exceeds _MAX_LOG_BYTES.
 
-    Keeps up to _MAX_LOG_BACKUPS rotated copies (.1, .2, .3).
-    Rotation: delete .3 (if exists), shift .2→.3, .1→.2, rename current→.1.
+    Keeps up to _MAX_LOG_BACKUPS rotated copies (.1 … .20).
+    Rotation: shift .19→.20, .18→.19, … .1→.2, rename current→.1.
+    Total ceiling: ~100 MB (20 × 5 MB).
     Called at daemon startup, before redirecting file descriptors.
     """
     try:
@@ -689,6 +736,55 @@ def _filter_log_tail(lines: list, run_id: Optional[str],
     return lines[-max_lines:]
 
 
+def _filter_compact(lines: list) -> list:
+    """Extract only structured-tagged lines for agent consumption.
+
+    Returns lines matching [STEP:], [DONE:], [WARN:], [ERROR:]
+    in their original order.
+    """
+    return [l for l in lines if _TAG_RE.search(l)]
+
+
+def _build_summary(steps: dict, state: str) -> str:
+    """Build a one-line machine-friendly status summary.
+
+    Format: "step=status step=status …" or descriptive text for edge cases.
+    Example: "fetch=ok enqueue=ok ingest=running(3/10) sync=pending digest=pending"
+    """
+    if state == "not_found" or not steps:
+        if state == "not_found":
+            return "not_found"
+        return state
+
+    parts = []
+    step_order = ["fetch", "enqueue", "ingest", "sync", "digest"]
+    for sname in step_order:
+        if sname not in steps:
+            continue
+        s = steps[sname]
+        status = s.get("status", "?")
+        error = s.get("error", None)
+
+        if status == "completed" and not error:
+            parts.append(f"{sname}=ok")
+        elif status == "completed" and error:
+            parts.append(f"{sname}=warn({error[:20]})")
+        elif status == "running":
+            parts.append(f"{sname}=running")
+        elif status == "failed":
+            parts.append(f"{sname}=failed")
+        else:
+            parts.append(f"{sname}={status}")
+
+    # Add steps not in standard order
+    for sname, s in steps.items():
+        if sname not in step_order:
+            status = s.get("status", "?")
+            parts.append(f"{sname}={status}")
+
+    return " ".join(parts) if parts else state
+
+
 def _status_json() -> str:
     """Return JSON status block for the daemon (--status).
 
@@ -698,7 +794,9 @@ def _status_json() -> str:
       run_id: str|null
       state: "starting"|"running"|"completed"|"dead"|"not_found"
       steps: dict (from pipeline_state table)
-      log_tail: last 20 lines of daemon log
+      summary: str — one-line machine-friendly digest (e.g. "fetch=ok ingest=running")
+      log_tail: last 30 lines of daemon log (full)
+      log_tail_compact: only [STEP:]/[DONE:]/[WARN:]/[ERROR:] tagged lines
       log_file: path to daemon log
     """
     result = {
@@ -707,7 +805,9 @@ def _status_json() -> str:
         "run_id": None,
         "state": "not_found",
         "steps": {},
+        "summary": "",
         "log_tail": [],
+        "log_tail_compact": [],
         "log_file": str(DAEMON_LOG_FILE),
     }
 
@@ -715,6 +815,7 @@ def _status_json() -> str:
         result["state"] = "not_found"
         # Check if there's a recently completed run in pipeline_state
         result["steps"] = _get_last_pipeline_state()
+        result["summary"] = _build_summary(result["steps"], "not_found")
         return json.dumps(result, indent=2)
 
     content = DAEMON_PID_FILE.read_text().strip().split("\n", 1)
@@ -749,10 +850,15 @@ def _status_json() -> str:
         if all_done:
             result["state"] = "completed"
 
+    # Build summary from step states
+    result["summary"] = _build_summary(steps, result["state"])
+
     # Tail the log — filtered by run_id to avoid stale data from previous runs
     if DAEMON_LOG_FILE.exists():
         lines = DAEMON_LOG_FILE.read_text(errors="replace").splitlines()
-        result["log_tail"] = _filter_log_tail(lines, run_id)
+        filtered = _filter_log_tail(lines, run_id, max_lines=30)
+        result["log_tail"] = filtered
+        result["log_tail_compact"] = _filter_compact(filtered)
 
     return json.dumps(result, indent=2)
 
