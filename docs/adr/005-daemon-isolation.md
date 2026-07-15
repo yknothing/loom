@@ -63,53 +63,44 @@ Detach the pipeline from the agent session's process tree entirely:
 | `--daemon` | Double-fork and run pipeline in background | <1s |
 | `--status` | JSON status: alive/running/completed/steps/log_tail | <1s |
 | `--kill` | SIGTERM daemon + wait 10s + SIGKILL if stuck | <1s |
+| `--step <name>` | Run single step (bypasses foreground guard) | varies |
+| `--allow-foreground` | Override guard for dev testing | varies |
 
-All three commands return in under 1 second. The agent session's 1800s cron timeout now gates the _polling loop_, not individual exec calls.
+All control commands return in under 1 second. The agent session's 1800s cron timeout now gates the _polling loop_, not individual exec calls.
 
-### Double-Fork Rationale
+### Hardening (2026-07-15 v2)
 
-```
-Fork 1: parent → exit (original caller gets PID immediately)
-         child → setsid() → fork 2
+Four issues identified and fixed after initial implementation:
 
-Fork 2: child → write PID file → exit
-         grandchild → actual daemon (run pipeline)
-```
+1. **Log rotation**: Daemon log rotates at 5MB, keeps 3 backups. Best-effort (disk full → skip, don't block).
+2. **PID wait recovery**: Timeout 5s→15s, with `ps` fallback to find orphaned grandchild.
+3. **Status log filtering**: `--status` filters log_tail by run_id, preventing stale data misjudgment.
+4. **Foreground guard**: Agent context auto-detected; full pipeline blocked, `--step` and `--daemon` bypass.
 
-- `setsid()` creates a new session → grandchild is NOT in the agent's process group
-- Grandchild is NOT a session leader → can never re-acquire a controlling terminal
-- OpenClaw's exec timeout can only kill the original caller process (Fork 1 parent)
-- The daemon grandchild survives independently
+### Design Principle: Make the Safe Path the Default Path
 
-### Status Polling Protocol
+The foreground guard embodies a key design principle for LLM-agent-facing tools:
+- **Default behavior = safe behavior** (daemon mode, or blocked)
+- **Unsafe behavior requires explicit opt-in** (`--allow-foreground` flag)
+- **Quick safe operations always work** (`--step`, `--status`, `--kill`)
 
-`--status` returns JSON:
+This prevents the agent from accidentally choosing a path that leads to SIGTERM, regardless of which model is running or what timeout it picks.
 
-```json
-{
-  "alive": true,
-  "pid": 12345,
-  "run_id": "20260715-080010",
-  "state": "running",
-  "steps": {
-    "fetch": {"status": "completed", ...},
-    "enqueue": {"status": "completed", ...},
-    "ingest": {"status": "running", ...}
-  },
-  "log_tail": ["last 20 lines"],
-  "log_file": "/tmp/loom-pipeline-daemon.log"
-}
-```
+### Design Principle: Structurally Prevent Recurring Failures
 
-Agent can poll this every 30-120s to check progress. No more guessing whether pipeline is alive.
+The original problem (agent choosing too-short timeout) recurred for 3+ weeks across 5+ incidents because the fix was attempted at the wrong level:
+- ❌ Prompt engineering ("use timeout=3600") → agent ignored it
+- ❌ Internal signal handling (ADR-003) → external kill beat it
+- ✅ Process isolation (double-fork) → structurally decoupled lifecycle
 
-### Kill + Cleanup Protocol
+**Lesson: When the same failure recurs 3+ times, the fix is at the wrong architectural level. Escalate to structural decoupling.**
 
-When cron timeout nears (e.g., 1500s of 1800s elapsed):
-1. `--kill` sends SIGTERM to daemon
-2. Pipeline's signal handler triggers graceful shutdown (ADR-003 checkpoints)
-3. After daemon is dead: read digest from wiki/daily/YYYY-MM-DD.md
-4. Deliver digest or error report
+### Process Mechanism: Adversarial Review + Semantic Tests
+
+The hardening v2 fixes were found through adversarial review of the initial implementation. Two process mechanisms prevent recurrence:
+
+1. **Test semantic behavior, not existence**: Tests verify "guard blocks foreground in agent context" (semantic), not "guard function exists" (structural).
+2. **Adversarial review after implementation**: Before marking complete, explicitly enumerate: What does the help message claim? Does the code match the claim? What path does --step actually take? What if env vars are empty strings?
 
 ## Consequences
 
@@ -118,64 +109,42 @@ When cron timeout nears (e.g., 1500s of 1800s elapsed):
 - **Zero tolerance for exec timeout**: daemon is immune to agent-chosen timeouts
 - **Simple agent contract**: 3 commands, each <1s, no more `while kill -0` loops
 - **State visible**: `--status` gives exact pipeline progress, not just "it's running"
-- **Backward compatible**: `--daemon` is optional; foreground mode unchanged
-- **Self-cleaning**: daemon PID removed on completion or kill; stale PID detection built in
+- **Backward compatible**: `--daemon` is optional; foreground mode unchanged (with guard)
+- **Self-cleaning**: daemon PID removed on completion or kill; stale PID detection built-in
+- **Self-healing**: orphaned daemon can be found via `ps` fallback
 
 ### Negative
 
-- **New PID file**: `/tmp/loom-pipeline-daemon.pid` parallel to existing `/tmp/loom-pipeline.pid`
+- **Two PID files**: `/tmp/loom-pipeline-daemon.pid` + `/tmp/loom-pipeline.pid`
 - **Double-fork complexity**: harder to debug if fork itself fails
-- **Status polling relies on DB**: must check `pipeline_state` table, not just PID
+- **Log rotation adds I/O at startup**: mitigated by best-effort design
 
-### Risks
+### Risks and Mitigations
 
-- **Daemon leak**: if `--kill` fails and daemon keeps running → next cron detects stale PID and refuses to start new daemon. Mitigation: add `--daemon --force` or detect stale PIDs.
-- **Log rotation**: daemon log is `/tmp/loom-pipeline-daemon.log` (rotates per run). Large runs could fill `/tmp`. Mitigation: pipeline log already in TechLoom/logs/; daemon log is stdout/stderr only.
+| Risk | Mitigation |
+|------|-----------|
+| Daemon leak (kill fails) | Stale PID detection + `--daemon` refuses if PID alive |
+| Log fills /tmp | Rotation at 5MB, 3 backups max = 20MB ceiling |
+| ps finds wrong process | Matches `pipeline_runner.py --daemon` specifically, excludes self |
+| Agent bypasses guard | `--step` allowed (quick), full pipeline blocked, `--allow-foreground` for dev |
 
 ## Alternative Considered
 
 ### A. Fix the agent's exec timeout choice (cron prompt change)
-- Rejected: Not reliable. LLM agents are not deterministic. Even with explicit instructions ("use timeout=1800"), different models/contexts make different choices. We've tried this before (7/9 cron prompt said "timeout=3600" but agent still chose 300).
+- Rejected: Not reliable. LLM agents are not deterministic.
 
 ### B. Pre-wrap pipeline in a background shell script
-- Rejected: `&` from shell still ties to the agent's process group. OpenClaw can kill the process tree.
+- Rejected: `&` from shell still ties to the agent's process group.
 
 ### C. Use cron directly (not via OpenClaw agent)
-- Rejected: Loses the agent's intelligence (quality checking, conditional delivery, error reporting).
+- Rejected: Loses the agent's intelligence (quality checking, conditional delivery).
 
 ### D. Use systemd service
 - Rejected: OS-level dependency. Cron + daemon is simpler and self-contained.
-
-## Migration
-
-### Cron Payload Update
-
-Old (fragile):
-
-```
-1. cd ... && python3 pipeline_runner.py   → agent chooses timeout:300 → SIGTERM
-```
-
-New (resilient):
-
-```
-1. --daemon: start detached pipeline      → returns <1s
-2. Poll --status every 60s until:
-   a. state=completed → read digest, deliver
-   b. elapsed > 1500s → --kill, read digest (degraded), deliver
-   c. state=dead → read digest, deliver error report
-```
-
-### Verification
-
-1. `--daemon` returns immediately with PID
-2. `ps aux | grep pipeline_runner` shows independent process (PPID=1)
-3. Kill the agent session — daemon keeps running
-4. `--status` reflects real pipeline state
-5. Digest generated even if agent exits early
 
 ## References
 
 - ADR-003: Pipeline Resilience Architecture
 - ADR-002: Probe False Negative Incident
-- 2026-07-14 cron failure analysis (SIGTERM at 299s, timeout:300 chosen by zai/glm-5.2)
+- 2026-07-14 cron failure analysis (SIGTERM at 299s)
+- `tests/test_daemon_mode.py` — 22 tests covering all hardening fixes
