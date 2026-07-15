@@ -515,6 +515,80 @@ def _remove_pid():
 DAEMON_PID_FILE = Path("/tmp/loom-pipeline-daemon.pid")
 DAEMON_LOG_FILE = Path("/tmp/loom-pipeline-daemon.log")
 
+# Max daemon log size before rotation (5 MB)
+_MAX_LOG_BYTES = 5 * 1024 * 1024
+_MAX_LOG_BACKUPS = 3
+
+
+def _rotate_daemon_log():
+    """Rotate daemon log if it exceeds _MAX_LOG_BYTES.
+
+    Keeps up to _MAX_LOG_BACKUPS rotated copies (.1, .2, .3).
+    Rotation: delete .3 (if exists), shift .2→.3, .1→.2, rename current→.1.
+    Called at daemon startup, before redirecting file descriptors.
+    """
+    try:
+        if not DAEMON_LOG_FILE.exists():
+            return
+        if DAEMON_LOG_FILE.stat().st_size < _MAX_LOG_BYTES:
+            return
+    except OSError:
+        # Can't stat (permissions, broken symlink, etc.) — skip rotation
+        return
+
+    # Shift existing backups: .2→.3, .1→.2, then current→.1
+    for i in range(_MAX_LOG_BACKUPS - 1, 0, -1):
+        src = Path(str(DAEMON_LOG_FILE) + f".{i}")
+        dst = Path(str(DAEMON_LOG_FILE) + f".{i + 1}")
+        try:
+            if src.exists():
+                if dst.exists():
+                    dst.unlink()
+                src.rename(dst)
+        except OSError:
+            pass  # Best-effort rotation
+
+    # Rename current log to .1
+    backup1 = Path(str(DAEMON_LOG_FILE) + ".1")
+    try:
+        if backup1.exists():
+            backup1.unlink()
+        DAEMON_LOG_FILE.rename(backup1)
+    except OSError:
+        pass  # Best-effort
+
+
+def _find_orphaned_daemon() -> Optional[int]:
+    """Search for an orphaned pipeline_runner daemon process via ps.
+
+    Called when the PID file isn't written within the timeout.
+    Returns the PID if found, None otherwise.
+    """
+    try:
+        result = subprocess.run(
+            ["ps", "-eo", "pid,ppid,command"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return None
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+    current_pid = os.getpid()
+    for line in result.stdout.splitlines()[1:]:  # skip header
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        command = parts[2]
+        # Match pipeline_runner.py with --daemon flag
+        if pid != current_pid and "pipeline_runner.py" in command and "--daemon" in command:
+            return pid
+    return None
+
 
 def _daemonize(run_id: str):
     """Double-fork daemonization. Returns immediately in the parent;
@@ -540,6 +614,9 @@ def _daemonize(run_id: str):
         os._exit(0)
 
     # Grandchild (daemon)
+    # Rotate log BEFORE redirecting file descriptors
+    _rotate_daemon_log()
+
     # Redirect stdio to the daemon log file
     daemon_log_fd = os.open(
         str(DAEMON_LOG_FILE),
@@ -561,14 +638,55 @@ def _daemonize(run_id: str):
     return True  # daemon: go run the pipeline
 
 
-def _wait_for_daemon_pid(timeout: float = 5.0):
-    """Poll DAEMON_PID_FILE until it appears (written by fork-2 child)."""
+def _wait_for_daemon_pid(timeout: float = 15.0):
+    """Poll DAEMON_PID_FILE until it appears (written by fork-2 child).
+
+    On timeout, attempts to recover via ps search for orphaned daemon.
+    Only raises RuntimeError if no daemon process can be found.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if DAEMON_PID_FILE.exists():
             return
         time.sleep(0.1)
-    raise RuntimeError(f"Daemon PID file not written within {timeout}s")
+    # Timeout reached — try to find the orphaned daemon via ps
+    orphan_pid = _find_orphaned_daemon()
+    if orphan_pid is not None:
+        # Write the PID file ourselves to recover
+        DAEMON_PID_FILE.write_text(str(orphan_pid) + "\n")
+        return
+    raise RuntimeError(
+        f"Daemon PID file not written within {timeout}s "
+        f"and no orphaned daemon process found"
+    )
+
+
+def _filter_log_tail(lines: list, run_id: Optional[str],
+                        max_lines: int = 20) -> list:
+    """Filter daemon log lines to only show the current run.
+
+    Strategy:
+    1. If run_id is present, find the line containing the run_id
+       (pipeline header: "Pipeline — {run_id}") and only show lines from there.
+    2. If run_id is None or not found in log, fall back to last N lines.
+    """
+    if not lines:
+        return []
+
+    if run_id:
+        # Find the start of the current run's output
+        run_start_idx = None
+        for i, line in enumerate(lines):
+            if run_id in line:
+                run_start_idx = i
+                break
+
+        if run_start_idx is not None:
+            relevant = lines[run_start_idx:]
+            return relevant[-max_lines:]
+
+    # Fallback: last N lines (backward compatible)
+    return lines[-max_lines:]
 
 
 def _status_json() -> str:
@@ -631,10 +749,10 @@ def _status_json() -> str:
         if all_done:
             result["state"] = "completed"
 
-    # Tail the log
+    # Tail the log — filtered by run_id to avoid stale data from previous runs
     if DAEMON_LOG_FILE.exists():
         lines = DAEMON_LOG_FILE.read_text(errors="replace").splitlines()
-        result["log_tail"] = lines[-20:]
+        result["log_tail"] = _filter_log_tail(lines, run_id)
 
     return json.dumps(result, indent=2)
 
@@ -674,13 +792,16 @@ def _get_pipeline_state_for_run(run_id: str) -> dict:
     """Get all pipeline_state rows for a given run_id."""
     if not run_id:
         return {}
-    conn = sqlite3.connect(str(DB_PATH))
-    rows = conn.execute("""
-        SELECT step, status, started_at, completed_at, error
-        FROM pipeline_state WHERE run_id = ?
-        ORDER BY started_at
-    """, (run_id,)).fetchall()
-    conn.close()
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        rows = conn.execute("""
+            SELECT step, status, started_at, completed_at, error
+            FROM pipeline_state WHERE run_id = ?
+            ORDER BY started_at
+        """, (run_id,)).fetchall()
+        conn.close()
+    except sqlite3.OperationalError:
+        return {}
     return {
         r[0]: {"status": r[1], "started_at": r[2], "completed_at": r[3], "error": r[4]}
         for r in rows
@@ -689,14 +810,16 @@ def _get_pipeline_state_for_run(run_id: str) -> dict:
 
 def _get_last_pipeline_state() -> dict:
     """Get steps from the most recent completed run."""
-    conn = sqlite3.connect(str(DB_PATH))
-    # Find the most recent run_id with at least one completed step
-    row = conn.execute("""
-        SELECT run_id FROM pipeline_state
-        WHERE completed_at IS NOT NULL
-        ORDER BY completed_at DESC LIMIT 1
-    """).fetchone()
-    conn.close()
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        row = conn.execute("""
+            SELECT run_id FROM pipeline_state
+            WHERE completed_at IS NOT NULL
+            ORDER BY completed_at DESC LIMIT 1
+        """).fetchone()
+        conn.close()
+    except sqlite3.OperationalError:
+        return {}
     if row:
         return _get_pipeline_state_for_run(row[0])
     return {}
@@ -847,6 +970,33 @@ def run_pipeline(resume: bool = False, single_step: str = None):
         _log(f"Log: {PIPELINE_LOG}")
 
 
+def _check_foreground_guard(allow_foreground: bool = False):
+    """Prevent accidental foreground pipeline runs in agent context.
+
+    When OPENCLAW_SESSION_ID or OPENCLAW_AGENT_ID is set (or DAEMON_REQUIRED=1),
+    foreground mode is blocked unless --allow-foreground is explicitly passed.
+    This prevents the agent from bypassing daemon mode and getting SIGTERM'd.
+    """
+    if allow_foreground:
+        return
+
+    daemon_required = os.environ.get("DAEMON_REQUIRED", "").strip()
+    in_agent_context = (
+        os.environ.get("OPENCLAW_SESSION_ID", "").strip()
+        or os.environ.get("OPENCLAW_AGENT_ID", "").strip()
+    )
+
+    if daemon_required or in_agent_context:
+        print(
+            "⛔ Foreground pipeline execution blocked in agent context.\n"
+            "   Use --daemon to run in background (recommended).\n"
+            "   Or pass --allow-foreground to override (for dev/testing).\n"
+            "   Tip: --status, --kill, and --step always work.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Resilient Cognitive Flywheel Pipeline Runner"
@@ -859,6 +1009,8 @@ def main():
                         help="SIGTERM the running daemon")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from last checkpoint")
+    parser.add_argument("--allow-foreground", action="store_true",
+                        help="Override foreground guard (for dev/testing in agent context)")
     parser.add_argument("--step", type=str, default=None,
                         help="Run a single step (fetch|enqueue|ingest|sync|digest)")
     args = parser.parse_args()
@@ -902,6 +1054,7 @@ def main():
             return
 
     # ── Normal foreground execution ──
+    _check_foreground_guard(allow_foreground=args.allow_foreground)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     sys.exit(run_pipeline(resume=args.resume, single_step=args.step))
 
