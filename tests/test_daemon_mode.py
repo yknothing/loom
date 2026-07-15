@@ -348,17 +348,43 @@ class TestForegroundGuard:
         # Should not raise — empty string is falsy
         pr._check_foreground_guard(allow_foreground=False)
 
-    def test_status_and_kill_not_blocked_by_guard(self, monkeypatch):
-        """--status and --kill should work regardless of guard."""
+    def test_full_pipeline_blocked_but_step_allowed_in_agent_context(
+            self, monkeypatch):
+        """Full pipeline foreground should be blocked, but --step should bypass.
+
+        This is the adversarial test: --step digest is a quick rescue operation
+        that must work from agent context. Only the full pipeline (no --step)
+        should be blocked.
+        """
         import pipeline_runner as pr
+        import inspect
 
         monkeypatch.setenv("OPENCLAW_SESSION_ID", "test-session-123")
 
-        # These should not call _check_foreground_guard at all
-        # Verify by ensuring they don't raise SystemExit
-        # We can't easily call main() without full argparse, but we can
-        # verify the guard function is only called for the foreground path
-        assert pr._check_foreground_guard.__name__ == "_check_foreground_guard"
+        # The guard function itself blocks when called directly
+        with pytest.raises(SystemExit):
+            pr._check_foreground_guard(allow_foreground=False)
+
+        # But main() should skip the guard when --step is provided.
+        # Verify via source inspection that the guard is conditional on --step.
+        source = inspect.getsource(pr.main)
+        assert "if not args.step" in source, \
+            "main() must skip foreground guard when --step is provided"
+
+    def test_daemon_mode_not_blocked_by_guard(self, monkeypatch):
+        """--daemon should never hit the foreground guard."""
+        import pipeline_runner as pr
+        import inspect
+
+        monkeypatch.setenv("OPENCLAW_SESSION_ID", "test-session-123")
+
+        # --daemon path is before the guard call in main()
+        source = inspect.getsource(pr.main)
+        # The guard should be after the daemon block
+        daemon_idx = source.index("args.daemon")
+        guard_idx = source.index("_check_foreground_guard")
+        assert daemon_idx < guard_idx, \
+            "--daemon must be handled before the foreground guard"
 
 
 # ────────────────────────────────────────────

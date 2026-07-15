@@ -991,7 +991,7 @@ def _check_foreground_guard(allow_foreground: bool = False):
             "⛔ Foreground pipeline execution blocked in agent context.\n"
             "   Use --daemon to run in background (recommended).\n"
             "   Or pass --allow-foreground to override (for dev/testing).\n"
-            "   Tip: --status, --kill, and --step always work.",
+            "   Note: --status, --kill, --daemon, and --step bypass this guard.",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -1054,7 +1054,10 @@ def main():
             return
 
     # ── Normal foreground execution ──
-    _check_foreground_guard(allow_foreground=args.allow_foreground)
+    # --step is a quick single-step operation (e.g. digest rescue), not the
+    # full pipeline. It's safe in agent context and should bypass the guard.
+    if not args.step:
+        _check_foreground_guard(allow_foreground=args.allow_foreground)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     sys.exit(run_pipeline(resume=args.resume, single_step=args.step))
 
