@@ -50,16 +50,36 @@ def _insert_article(queue, filepath, completed_at, title_en="Test Article",
 
 
 def test_state_file_created(tmp_env, capsys):
-    """When --since-last is used and no state file exists, falls back to days=1 and creates state file."""
+    """When --since-last is used and no state file exists, falls back to days=1 and creates state file.
+
+    Uses 3 distinct articles to exceed MIN_ARTICLES_FOR_STATE_SAVE and avoid dedup.
+    """
     db_path = tmp_env["db"]
     state_path = tmp_env["state"]
 
     queue = TaskQueue(str(db_path))
     today = date.today()
-    # Insert article from today
-    _insert_article(queue, f"{today.isoformat()}-new-article.md",
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    title_en="Fresh Article", quality_score=0.8)
+    today_str = today.isoformat()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Insert 3 distinct articles with different categories/tags to avoid dedup
+    _insert_article(queue, f"{today_str}-new-article-ml.md",
+                    now_str,
+                    title_en="ML Breakthrough in Transformers",
+                    category="ai", quality_score=0.8,
+                    tags=["ml", "transformers"],
+                    key_insights=["novel attention mechanism"])
+    _insert_article(queue, f"{today_str}-new-article-sec.md",
+                    now_str,
+                    title_en="Security Vulnerability in Web Frameworks",
+                    category="security", quality_score=0.75,
+                    tags=["security", "web"],
+                    key_insights=["zero-day exploit chain"])
+    _insert_article(queue, f"{today_str}-new-article-cloud.md",
+                    now_str,
+                    title_en="Cloud Infrastructure Cost Optimization",
+                    category="devops", quality_score=0.7,
+                    tags=["cloud", "cost"],
+                    key_insights=["serverless savings"])
     queue.close()
 
     # No state file yet
@@ -70,17 +90,19 @@ def test_state_file_created(tmp_env, capsys):
 
     captured = capsys.readouterr()
     data = json.loads(captured.out)
-    assert len(data) >= 1
-    assert data[0]["title"] == "Fresh Article"
+    assert len(data) >= 3
 
-    # State file should now exist
+    # State file should now exist (≥3 articles → state marker advanced)
     assert state_path.exists()
     state = json.loads(state_path.read_text())
     assert "last_digest_ts" in state
 
 
 def test_state_file_updated(tmp_env, capsys):
-    """After generating digest, state file timestamp is updated."""
+    """After generating digest, state file timestamp is updated.
+
+    Uses 3 distinct articles to exceed MIN_ARTICLES_FOR_STATE_SAVE.
+    """
     db_path = tmp_env["db"]
     state_path = tmp_env["state"]
 
@@ -92,8 +114,22 @@ def test_state_file_updated(tmp_env, capsys):
     state_path.write_text(json.dumps({"last_digest_ts": "2026-06-01 08:00:00"}))
 
     queue = TaskQueue(str(db_path))
-    _insert_article(queue, f"{today_str}-article.md", "2026-06-05 10:00:00",
-                    title_en="New Article", quality_score=0.8)
+    # Insert 3 distinct articles (≥ MIN_ARTICLES_FOR_STATE_SAVE) so state IS advanced
+    _insert_article(queue, f"{today_str}-article-alpha.md", "2026-06-05 10:00:00",
+                    title_en="Alpha Go Evolution",
+                    category="ai", quality_score=0.85,
+                    tags=["go", "rl"],
+                    key_insights=["self-play mastery"])
+    _insert_article(queue, f"{today_str}-article-beta.md", "2026-06-05 10:01:00",
+                    title_en="Beta Release Notes Analysis",
+                    category="devops", quality_score=0.75,
+                    tags=["releases", "software"],
+                    key_insights=["breaking changes overview"])
+    _insert_article(queue, f"{today_str}-article-gamma.md", "2026-06-05 10:02:00",
+                    title_en="Gamma Ray Detection Improvements",
+                    category="science", quality_score=0.7,
+                    tags=["physics", "astronomy"],
+                    key_insights=["detector sensitivity breakthrough"])
     queue.close()
 
     with patch("sys.argv", ["curator.py", "--since-last", "--json"]):

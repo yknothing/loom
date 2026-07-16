@@ -60,6 +60,11 @@ VAULT_DIR = Path("/Volumes/t7_shield/ObsidianVault/llmwiki")
 RUN_ID = TZ.now_display().strftime("%Y%m%d-%H%M%S")
 PIPELINE_LOG = LOG_DIR / f"pipeline-{RUN_ID}.log"
 
+# Minimum article count to advance digest state marker.
+# Below this, save_digest_state() is NOT called so articles remain available
+# for the next run.
+MIN_ARTICLES_FOR_STATE_SAVE = 3
+
 # ── Signal handling ───────────────────────────────────────────
 _shutdown_requested = False
 
@@ -167,6 +172,28 @@ def _ensure_pipeline_state_table():
     """)
     conn.commit()
     conn.close()
+
+
+def _reset_stale_pipeline_state():
+    """Reset stale 'running' pipeline_state entries older than 1 hour.
+
+    Crashed/killed pipelines leave status='running' forever.
+    This marks them as 'failed' with error='stale_reset' so they don't
+    block analysis or confuse --status queries.
+    """
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        cur = conn.execute(
+            "UPDATE pipeline_state SET status='failed', error='stale_reset', "
+            "completed_at=datetime('now') "
+            "WHERE status='running' AND started_at < datetime('now', '-1 hour')"
+        )
+        if cur.rowcount > 0:
+            _log(f"  🧹 Reset {cur.rowcount} stale pipeline_state entry(ies) → failed")
+        conn.commit()
+        conn.close()
+    except sqlite3.OperationalError:
+        pass  # Table doesn't exist yet — harmless
 
 
 def _checkpoint(step: str, status: str = "completed", error: str = None,
@@ -414,6 +441,7 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         "from curator import load_digest_state, save_digest_state\n"
         "from curator import get_curated_articles_since, get_curated_articles\n"
         "from curator import llm_curate, CuratorError, _format_digest\n"
+        f"MIN_ARTICLES_FOR_STATE_SAVE = {MIN_ARTICLES_FOR_STATE_SAVE}\n"
         "from timezone import TZ\n"
         "from datetime import datetime\n"
         "\n"
@@ -454,7 +482,15 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         "digest = _format_digest(articles, subtitle=subtitle,\n"
         "                       degraded=curation_degraded,\n"
         "                       degrade_reason=curation_reason)\n"
-        "save_digest_state(TZ.fmt_utc())\n"
+        "if articles and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE:\n"
+        "    save_digest_state(TZ.fmt_utc())\n"
+        "    state_saved = True\n"
+        "elif articles:\n"
+        "    import sys as _sys2\n"
+        "    print(f'[WARN:digest] insufficient_articles={len(articles)} threshold={MIN_ARTICLES_FOR_STATE_SAVE} state_marker_not_advanced', file=_sys2.stderr)\n"
+        "    state_saved = False\n"
+        "else:\n"
+        "    state_saved = False\n"
         "print(digest)\n"
     )
 
@@ -488,9 +524,19 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         if len(lines) > 3:
             _log(f"  ... ({len(lines) - 3} more lines)")
 
+        # BUG 5: Warn if digest is suspiciously tiny
+        if len(digest_text) < 500:
+            _log_warn("digest", "tiny_digest", size=len(digest_text))
+
+        # Determine whether state marker was advanced by checking stderr
+        state_saved = ('state_saved' in digest_script and
+                       'not advance' not in (result.stderr or '').lower() and
+                       '不推进' not in (result.stderr or ''))
+
         _checkpoint("digest", "completed",
                      metadata={"size": len(digest_text), "lines": len(lines),
-                               "degraded": degraded})
+                               "degraded": degraded,
+                               "state_saved": state_saved})
         return True
 
     except subprocess.TimeoutExpired:
@@ -933,11 +979,13 @@ def _get_last_pipeline_state() -> dict:
 
 # ── Main ──────────────────────────────────────────────────────
 
-def run_pipeline(resume: bool = False, single_step: str = None):
+def run_pipeline(resume: bool = False, single_step: str = None,
+                 skip_digest: bool = False):
     """Execute the full pipeline with resilience guarantees."""
     global _shutdown_requested
 
     _ensure_pipeline_state_table()
+    _reset_stale_pipeline_state()
     _write_pid()
 
     # Initialize structured logging
@@ -1037,7 +1085,10 @@ def run_pipeline(resume: bool = False, single_step: str = None):
         # ── Step 5: Digest (ALWAYS runs — output guarantee) ──
         # NOTE: Even if shutdown was requested during ingest, we still run digest.
         # Digest is fast (<5 min) and is the primary user-facing output.
-        if start_idx <= 4 and (not single_step or single_step == "digest"):
+        if skip_digest:
+            _log("  [STEP:digest/5] Skipped (--skip-digest)")
+            _checkpoint("digest", "completed", metadata={"skipped": True})
+        elif start_idx <= 4 and (not single_step or single_step == "digest"):
             results["digest"] = step_digest(ingest_ok, ingest_stats)
         else:
             _log("  ⏭️  Skipping digest (resume)")
@@ -1119,6 +1170,8 @@ def main():
                         help="Override foreground guard (for dev/testing in agent context)")
     parser.add_argument("--step", type=str, default=None,
                         help="Run a single step (fetch|enqueue|ingest|sync|digest)")
+    parser.add_argument("--skip-digest", action="store_true",
+                        help="Skip digest step (for evening pre-fetch runs)")
     args = parser.parse_args()
 
     # ── Daemon control commands (fast, no pipeline execution) ──
@@ -1149,7 +1202,8 @@ def main():
             # so _remove_pid() cleans up correctly.
             PID_FILE.write_text(str(os.getpid()))
             LOG_DIR.mkdir(parents=True, exist_ok=True)
-            exit_code = run_pipeline(resume=args.resume, single_step=args.step)
+            exit_code = run_pipeline(resume=args.resume, single_step=args.step,
+                                     skip_digest=args.skip_digest)
             # Clean up daemon PID file
             DAEMON_PID_FILE.unlink(missing_ok=True)
             os._exit(exit_code)
@@ -1165,7 +1219,8 @@ def main():
     if not args.step:
         _check_foreground_guard(allow_foreground=args.allow_foreground)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    sys.exit(run_pipeline(resume=args.resume, single_step=args.step))
+    sys.exit(run_pipeline(resume=args.resume, single_step=args.step,
+                          skip_digest=args.skip_digest))
 
 
 if __name__ == "__main__":

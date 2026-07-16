@@ -48,6 +48,11 @@ from ingest.config import db_path, data_dir
 DB_PATH = db_path()
 DIGEST_STATE_PATH = data_dir() / "digest-state.json"
 
+# Minimum article count to advance digest state marker.
+# Below this, save_digest_state() is NOT called so articles remain available
+# for the next run.
+MIN_ARTICLES_FOR_STATE_SAVE = 3
+
 # Categories that tend to be news-heavy, not insight-rich → pull them down
 NEWSY_CATEGORIES = {"opinion", "other"}
 # Categories that tend to carry lasting insight → push them up
@@ -950,8 +955,10 @@ def main():
                                      degraded=degraded,
                                      degrade_reason=degrade_reason))
 
-            if articles:
+            if articles and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE:
                 save_digest_state(TZ.fmt_utc())
+            elif articles:
+                print(f"⚠️ 只有 {len(articles)} 篇文章，不推进增量标记（阈值 {MIN_ARTICLES_FOR_STATE_SAVE}）", file=sys.stderr)
         else:
             candidates = get_curated_articles_since(
                 since_ts, min_quality=args.min_quality, top_n=50
@@ -986,8 +993,10 @@ def main():
                                        degrade_reason=degrade_reason)
                     )
 
-            if articles:
+            if articles and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE:
                 save_digest_state(TZ.fmt_utc())
+            elif articles:
+                print(f"⚠️ 只有 {len(articles)} 篇文章，不推进增量标记（阈值 {MIN_ARTICLES_FOR_STATE_SAVE}）", file=sys.stderr)
     else:
         candidates = get_curated_articles(
             days=args.days, min_quality=args.min_quality, top_n=50
