@@ -22,6 +22,14 @@ class ErrorType(Enum):
 
 # Keywords → ErrorType mapping (ordered by specificity)
 CLASSIFICATION_RULES = [
+    # ── Content filter → RECOVERABLE (provider-specific, retry with different provider) ──
+    # Must come BEFORE the generic HTTP 400 PERMANENT rule.
+    ("contentfilter", ErrorType.RECOVERABLE),
+    ("content_filter", ErrorType.RECOVERABLE),
+    ('"code":"1301"', ErrorType.RECOVERABLE),
+    ("code 1301", ErrorType.RECOVERABLE),
+    ("sensitivecontentdetected", ErrorType.RECOVERABLE),
+
     # ── PERMANENT ──
     ("HTTP 400", ErrorType.PERMANENT),
     ("HTTP 401", ErrorType.PERMANENT),

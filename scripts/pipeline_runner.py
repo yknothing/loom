@@ -65,6 +65,29 @@ PIPELINE_LOG = LOG_DIR / f"pipeline-{RUN_ID}.log"
 # for the next run.
 MIN_ARTICLES_FOR_STATE_SAVE = 3
 
+def _advance_digest_state(reason: str = "") -> None:
+    """Advance digest state marker even when digest is skipped/failed.
+
+    Without this, a failed/skipped digest leaves the state marker stale,
+    so the next run pulls articles from an ever-widening window.
+    See analysis-2026-07-19-stale-articles.md RC2.
+    """
+    try:
+        import subprocess as _sp
+        _sp.run(
+            [sys.executable, "-c",
+             f"import sys; sys.path.insert(0, '{SCRIPTS_DIR}'); "
+             f"from curator import save_digest_state; "
+             f"from timezone import TZ; "
+             f"save_digest_state(TZ.fmt_utc())"],
+            capture_output=True, text=True, timeout=10,
+            cwd=str(LOOM_ROOT),
+        )
+        _log(f"  📌 Digest state marker advanced ({reason})")
+    except Exception as e:
+        _log(f"  ⚠️ Could not advance digest state marker: {e}")
+
+
 # ── Signal handling ───────────────────────────────────────────
 _shutdown_requested = False
 
@@ -1086,10 +1109,26 @@ def run_pipeline(resume: bool = False, single_step: str = None,
         # NOTE: Even if shutdown was requested during ingest, we still run digest.
         # Digest is fast (<5 min) and is the primary user-facing output.
         if skip_digest:
-            _log("  [STEP:digest/5] Skipped (--skip-digest)")
-            _checkpoint("digest", "completed", metadata={"skipped": True})
+            # RC1 fix: Check if today's digest is missing — if so, morning run
+            # likely failed. Generate digest instead of skipping.
+            today_digest_path = WIKI_DIR / "daily" / f"{TZ.now_display().strftime('%Y-%m-%d')}.md"
+            if not today_digest_path.exists():
+                _log("  [STEP:digest/5] Recovery: today's digest missing → generating")
+                digest_ok = step_digest(ingest_ok, ingest_stats)
+                results["digest"] = digest_ok
+                if not digest_ok:
+                    _advance_digest_state("digest failed (recovery)")
+            else:
+                _log("  [STEP:digest/5] Skipped (--skip-digest, today's digest exists)")
+                _advance_digest_state("skip-digest mode")
+                _checkpoint("digest", "completed", metadata={"skipped": True,
+                               "state_advanced": True})
         elif start_idx <= 4 and (not single_step or single_step == "digest"):
-            results["digest"] = step_digest(ingest_ok, ingest_stats)
+            digest_ok = step_digest(ingest_ok, ingest_stats)
+            results["digest"] = digest_ok
+            if not digest_ok:
+                # RC2 fix: advance state marker on digest failure too
+                _advance_digest_state("digest failed")
         else:
             _log("  ⏭️  Skipping digest (resume)")
 
