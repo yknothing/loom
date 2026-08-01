@@ -314,7 +314,7 @@ def get_curated_articles_since(
     since_ts: str,
     min_quality: float = 0.4,
     top_n: int = 10,
-    dedup_threshold: float = 0.75,
+    dedup_threshold: float = 0.68,
 ) -> list[dict]:
     """Fetch and rank articles completed after a given timestamp.
 
@@ -365,7 +365,7 @@ def get_curated_articles(
     days: int = 7,
     min_quality: float = 0.4,
     top_n: int = 10,
-    dedup_threshold: float = 0.75,
+    dedup_threshold: float = 0.68,
 ) -> list[dict]:
     """Fetch and rank articles by multi-dimensional quality score.
 
@@ -535,7 +535,13 @@ def _build_curation_prompt(candidates: list[dict], top_n: int) -> str:
     lines = [
         f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的文章，必须选满 {top_n} 篇。",
         f"候选不足 {top_n} 篇时全部入选，但不得少选。",
-        "考虑因素：洞察深度、主题多样性、来源多样性。",
+        "考虑因素：洞察深度、主题多样性、来源多样性、受众广度。",
+        "",
+        "⚠️ 硬性规则：",
+        "- 同一事件/话题最多只选1篇（如多篇报道同一新闻，选质量最高的一篇，其余跳过）",
+        "- 优先选择有深度分析和独到见解的文章，而非纯新闻报道或表面资讯",
+        "- 优先选择受众面广、有普遍参考价值的文章",
+        "- 避免选择过于小众、受众极窄的细节改进类文章（如某个小工具的 UI 微调）",
         "",
         "每篇需要提供：",
         "- chinese_title: 中文标题（翻译原文标题或用一句话概括主旨，15-30字）",
