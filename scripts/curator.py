@@ -661,13 +661,11 @@ def llm_curate(
     if not candidates:
         return []
 
-    if len(candidates) <= top_n:
-        _log_event("curation_skipped", reason="too_few_candidates",
-                   candidates=len(candidates), top_n=top_n)
-        for i, art in enumerate(candidates, 1):
-            art["_curation_rank"] = i
-            art["_curation_reason"] = "自动入选（候选不足）"
-        return candidates[:top_n]
+    # Even when candidates <= top_n, we still call LLM for:
+    # 1. Source diversity re-ordering (DF dominance prevention)
+    # 2. Chinese titles, short summaries, curation reasons
+    # 3. Topic de-duplication within the small set
+    # The LLM prompt already says "候选不足时全部入选" so it won't drop articles.
 
     # ── Pre-condition: API key MUST be available ──
     from ingest.providers import get_provider, default_provider
@@ -873,7 +871,7 @@ def generate_digest(
     degrade_reason = ""
 
     # Step 3: LLM curation
-    if use_llm and len(candidates) > top_n:
+    if use_llm and candidates:
         try:
             articles = llm_curate(candidates, top_n=top_n)
         except CuratorError as e:
@@ -941,7 +939,7 @@ def main():
 
             degraded = False
             degrade_reason = ""
-            if use_llm and len(candidates) > args.top:
+            if use_llm and candidates:
                 try:
                     articles = llm_curate(candidates, top_n=args.top)
                 except CuratorError as e:
@@ -972,7 +970,7 @@ def main():
 
             degraded = False
             degrade_reason = ""
-            if use_llm and len(candidates) > args.top:
+            if use_llm and candidates:
                 try:
                     articles = llm_curate(candidates, top_n=args.top)
                 except CuratorError as e:
@@ -1010,7 +1008,7 @@ def main():
 
         degraded = False
         degrade_reason = ""
-        if use_llm and len(candidates) > args.top:
+        if use_llm and candidates:
             try:
                 articles = llm_curate(candidates, top_n=args.top)
             except CuratorError as e:
