@@ -465,11 +465,37 @@ def _source_diversity(articles: list[dict]) -> dict:
     }
 
 
+def _url_from_frontmatter(filepath: str) -> str:
+    """Read the `url:` field from a raw article's frontmatter.
+
+    rss-fetch.py writes `url: <link>` into every raw markdown file's
+    frontmatter. Returns "" when the file is missing or has no url —
+    digest formatting then degrades to plain text titles.
+    """
+    if not filepath:
+        return ""
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            if f.readline().strip() != "---":
+                return ""
+            for line in f:
+                line = line.rstrip("\n")
+                if line.strip() == "---":
+                    break
+                if line.startswith("url:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        return ""
+    return ""
+
+
 def _format_digest(articles: list[dict], subtitle: str,
                    degraded: bool = False, degrade_reason: str = "") -> str:
     """Format a list of articles into a concise digest string.
 
     Design: one entry = title + source + 2-3 sentence summary + curation reason.
+    Titles hyperlink to the original article when its URL is available
+    from the raw frontmatter; otherwise they degrade to plain text.
     No metadata soup, no redundant subtitle lines, no emoji noise.
     """
     if not articles:
@@ -492,6 +518,11 @@ def _format_digest(articles: list[dict], subtitle: str,
         chinese_title = art.get("_chinese_title", "")
         original_title = art.get("title", "")
 
+        url = art.get("url") or _url_from_frontmatter(art.get("filepath", ""))
+
+        def _link(text: str) -> str:
+            return f"[{text}]({url})" if url else text
+
         # Prefer LLM-generated one-line summary; fall back to DB summary
         short_summary = art.get("_short_summary", "")
         summary = short_summary if short_summary else art.get("summary", "")
@@ -500,10 +531,10 @@ def _format_digest(articles: list[dict], subtitle: str,
 
         lines.append("")
         if chinese_title:
-            lines.append(f"**{i}. {chinese_title}**")
-            lines.append(f"原文：{original_title}{source_attr}")
+            lines.append(f"**{i}. {_link(chinese_title)}**")
+            lines.append(f"原文：{_link(original_title)}{source_attr}")
         else:
-            lines.append(f"**{i}. {original_title}**{source_attr}")
+            lines.append(f"**{i}. {_link(original_title)}**{source_attr}")
         if summary:
             lines.append(f"{summary}")
 

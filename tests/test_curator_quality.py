@@ -754,11 +754,11 @@ class TestDigestChineseTitleFormat:
         }]
 
     def test_chinese_title_is_headline(self, articles_with_chinese_titles):
-        """Chinese title must appear as the bold headline, not the English title."""
+        """Chinese title must appear as the bold headline (hyperlinked since 2026-09-01)."""
         digest = curator._format_digest(articles_with_chinese_titles, subtitle="测试")
 
-        assert "**1. 用对象存储构建无状态 Git 服务器**" in digest, (
-            "Chinese title must be the bold headline. Got:\n" + digest[:500]
+        assert "**1. [用对象存储构建无状态 Git 服务器](https://example.com)**" in digest, (
+            "Chinese title must be the hyperlinked bold headline. Got:\n" + digest[:500]
         )
 
     def test_original_title_as_subline(self, articles_with_chinese_titles):
@@ -768,8 +768,8 @@ class TestDigestChineseTitleFormat:
         assert "原文：" in digest, (
             "Must have '原文：' prefix for the original English title"
         )
-        assert "Building a Stateless Git Server" in digest, (
-            "Original English title must be present"
+        assert "原文：[Building a Stateless Git Server on Object Storage](https://example.com)" in digest, (
+            "Original English title must be hyperlinked"
         )
 
     def test_short_summary_used_over_db_summary(self, articles_with_chinese_titles):
@@ -798,4 +798,78 @@ class TestDigestChineseTitleFormat:
         assert entry_idx > 0, "Entry must not be at line 0"
         assert lines[entry_idx - 1].strip() == "", (
             f"Line before entry must be blank, got: '{lines[entry_idx-1]}'"
+        )
+
+
+class TestDigestHyperlinks:
+    """Verify article titles hyperlink to the original URL (2026-09-01 Bruce request).
+
+    URL lives in the raw file frontmatter (written by rss-fetch.py).
+    Expected format:
+      **1. [中文标题](url)**
+      原文：[English Title](url) — Source
+    """
+
+    @pytest.fixture
+    def article_with_url(self, tmp_path):
+        rss_dir = tmp_path / "raw" / "rss"
+        rss_dir.mkdir(parents=True, exist_ok=True)
+        filepath = rss_dir / "2026-09-01-test.md"
+        filepath.write_text(
+            "---\nsource: Test Source\nurl: https://example.com/post\n"
+            "date: 2026-09-01\n---\n\n# Test\n"
+        )
+        return [{
+            "title": "English Title",
+            "title_zh": "英文标题",
+            "summary": "summary",
+            "category": "ai",
+            "pub_date": "2026-09-01",
+            "tags": [],
+            "key_insights": [],
+            "filepath": str(filepath),
+            "quality_score": 0.8,
+            "_chinese_title": "中文标题",
+            "_short_summary": "一句话摘要",
+            "_curation_reason": "理由",
+        }]
+
+    @pytest.fixture
+    def article_without_url(self, article_with_url, tmp_path):
+        filepath = tmp_path / "raw" / "rss" / "2026-09-01-nourl.md"
+        filepath.write_text(
+            "---\nsource: Test Source\ndate: 2026-09-01\n---\n\n# No URL\n"
+        )
+        art = dict(article_with_url[0])
+        art["filepath"] = str(filepath)
+        return [art]
+
+    def test_headline_hyperlinked(self, article_with_url):
+        digest = curator._format_digest(article_with_url, subtitle="测试")
+        assert "**1. [中文标题](https://example.com/post)**" in digest, (
+            f"Chinese headline must link to URL. Got:\n{digest[:500]}"
+        )
+
+    def test_original_title_hyperlinked(self, article_with_url):
+        digest = curator._format_digest(article_with_url, subtitle="测试")
+        assert "原文：[English Title](https://example.com/post)" in digest, (
+            f"Original title must link to URL. Got:\n{digest[:500]}"
+        )
+
+    def test_missing_url_degrades_to_plain_text(self, article_without_url):
+        digest = curator._format_digest(article_without_url, subtitle="测试")
+        assert "**1. 中文标题**" in digest, (
+            "Without url, headline must stay plain text"
+        )
+        assert "原文：English Title" in digest, (
+            "Without url, original title must stay plain text"
+        )
+        assert "](http" not in digest, "No markdown links when url is missing"
+
+    def test_missing_file_degrades_gracefully(self, article_with_url):
+        art = dict(article_with_url[0])
+        art["filepath"] = "/nonexistent/path.md"
+        digest = curator._format_digest([art], subtitle="测试")
+        assert "**1. 中文标题**" in digest, (
+            "Missing file must degrade to plain text, not crash"
         )
