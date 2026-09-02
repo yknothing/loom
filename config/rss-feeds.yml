@@ -144,10 +144,7 @@ feeds:
     category: engineering
     priority: medium
 
-  - name: Ben Evans
-    url: https://ben-evans.com/feed
-    category: tech
-    priority: medium
+  # ben-evans.com/feed → 301 www → 404，备用 URL 也 404（2026-09-01 确认）— removed
 
   # bytepawn.com unreachable — removed
 
