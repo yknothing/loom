@@ -15,8 +15,9 @@ db_path: /path/to/TechLoom/data/task-queue.db
 log_dir: /path/to/TechLoom/logs
 
 curation:
-  # Max articles per source (URL domain) in one digest (2026-09-08 concentration fix)
-  max_per_source: 2
+  # Per-source hard cap: 0=off (2026-09-08: same-source accountability moved to
+  # the editorial review gate); >0 enables the cap
+  max_per_source: 0
 
 # ── Provider configuration (strategy pattern) ──
 # The pipeline reads provider config from here, not hardcoded.

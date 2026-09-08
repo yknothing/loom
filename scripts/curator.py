@@ -612,33 +612,40 @@ def _format_digest(articles: list[dict], subtitle: str,
 
 # ── LLM Curation ──────────────────────────────────────────────
 
-_CURATION_SYSTEM_PROMPT = """You are a discerning editor curating a daily reading list for a technical audience.
+_CURATION_SYSTEM_PROMPT = """You are the chief editor of a daily technology reading list for engineers and technical decision-makers.
 
-Your task: select the most valuable articles from a candidate pool.
+Your task: exercise editorial judgment — select the entries genuinely worth the reader's time.
 
-Selection criteria (in order of importance):
-1. Insight depth — does the article provide genuine analytical value beyond surface-level reporting?
-2. Topic diversity — avoid selecting multiple articles on the same narrow topic
-3. Source diversity — avoid selecting too many articles from the same source
+Standards:
+1. Insight depth — the reason for each pick must answer "what does the reader gain or what judgment changes", not "what happened".
+2. Topic discipline — never two entries on the same event.
+3. Same-source discipline — when several entries share one source, compare them one by one and keep only the strongest.
+4. Audience common sense — exclude marketing pieces and hyper-niche minutiae.
 
-For each selected article, provide a concise reason in Chinese explaining why it was chosen.
+Quantity: target 5-8 entries (hard cap and any reviewer instructions are stated in the task). When genuinely strong candidates are scarce, output only the entries that meet the bar and state the supply situation in the last reason.
+
+For each selected article, provide a concise reason in Chinese explaining what the reader gains.
 
 Output strictly as JSON, no markdown fences, no extra text."""
 
 
-def _build_curation_prompt(candidates: list[dict], top_n: int, max_per_source: int = 2) -> str:
-    """Build a structured prompt for LLM curation with 5-dim scores."""
+def _build_curation_prompt(candidates: list[dict], top_n: int, revision_notes: str = "") -> str:
+    """Build the editorial selection prompt for LLM curation.
+
+    2026-09-08 policy (Bruce): selection is editorial judgment, not quota —
+    target 5-8 entries, quality governs, and the draft is audited by the
+    mandatory editorial review gate (checklists/editorial-review.md).
+    """
     lines = [
-        f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的文章，必须选满 {top_n} 篇。",
-        f"候选不足 {top_n} 篇时全部入选，但不得少选。",
-        "考虑因素：洞察深度、主题多样性、来源多样性、受众广度。",
+        f"从以下 {len(candidates)} 篇候选文章中，选出真正值得读者花时间阅读的文章。",
+        f"目标数量：5-8 篇（硬上限 {top_n} 篇）。高质量候选不足 5 篇时，只输出真正达标的条目，并在最后一条的 reason 中注明当日供给状况。",
         "",
-        "⚠️ 硬性规则：",
-        "- 同一事件/话题最多只选1篇（如多篇报道同一新闻，选质量最高的一篇，其余跳过）",
-        f"- 同一来源（按文章所属网站域名计）最多选 {max_per_source} 篇；超出时跳过，优先保证来源多样性",
-        "- 优先选择有深度分析和独到见解的文章，而非纯新闻报道或表面资讯",
-        "- 优先选择受众面广、有普遍参考价值的文章",
-        "- 避免选择过于小众、受众极窄的细节改进类文章（如某个小工具的 UI 微调）",
+        "⚠️ 编辑规则：",
+        "- 洞察优先：只选有深度分析或独到见解的文章，跳过纯新闻报道和表面资讯",
+        "- 同一事件/话题最多只选1篇（多篇报道同一新闻时，选质量最高的一篇）",
+        "- 同一来源（按文章所属网站域名计）出现多篇时，逐篇比较、择优保留",
+        "- 排除受众极窄的内容（如某个小工具的 UI 微调）",
+        "- reason 必须回答'读者读到它获得了什么/改变了什么判断'，而非'发生了什么'",
         "",
         "每篇需要提供：",
         "- chinese_title: 中文标题（翻译原文标题或用一句话概括主旨，15-30字）",
@@ -682,7 +689,12 @@ def _build_curation_prompt(candidates: list[dict], top_n: int, max_per_source: i
         '{"selections": [{"rank": 1, "title": "原始英文标题", "chinese_title": "中文标题", "short_summary": "一句话摘要", "reason": "入选理由"}, ...]}'
     )
     lines.append("")
-    lines.append(f"只返回 JSON，不要有其他内容。必须选满 {top_n} 篇。")
+    if revision_notes:
+        lines.append("上一轮编辑评审意见（必须逐条落实）：")
+        lines.append(revision_notes)
+        lines.append("")
+
+    lines.append("只返回 JSON，不要有其他内容。")
 
     return "\n".join(lines)
 
@@ -740,7 +752,7 @@ def llm_curate(
     top_n: int = 10,
     provider: str = None,
     timeout: int = 120,
-    max_per_source: int = 2,
+    revision_notes: str = "",
 ) -> list[dict]:
     """Use LLM to curate the final reading list from coarse-filtered candidates.
 
@@ -781,7 +793,7 @@ def llm_curate(
     _log_event("curation_started", candidates=len(candidates),
                top_n=top_n, provider=provider, model=model)
 
-    user_prompt = _build_curation_prompt(candidates, top_n, max_per_source=max_per_source)
+    user_prompt = _build_curation_prompt(candidates, top_n, revision_notes=revision_notes)
 
     if api_format == "anthropic":
         url = f"{base_url}/v1/messages"
@@ -943,6 +955,182 @@ def llm_curate(
 # ── Digest Generation ──────────────────────────────────────────
 
 
+_EDITORIAL_REVIEW_SYSTEM_PROMPT = """You are the editorial reviewer for a daily technology reading digest.
+You are independent from the selector. Audit the draft against the checklist, then issue a verdict.
+Be strict: the digest's value is insight density, not coverage.
+Output strictly as JSON, no markdown fences, no extra text."""
+
+
+def _load_editorial_checklist() -> str:
+    path = Path(__file__).resolve().parent / "checklists" / "editorial-review.md"
+    return path.read_text(encoding="utf-8")
+
+
+def _parse_review(content: str):
+    """Parse reviewer JSON into a verdict dict; None if invalid."""
+    content = re.sub(r"^```(?:json)?\s*\n?", "", content)
+    content = re.sub(r"\n?```\s*$", "", content).strip()
+    parsed = None
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", content)
+        if match:
+            try:
+                parsed = json.loads(match.group())
+            except json.JSONDecodeError:
+                return None
+    if not isinstance(parsed, dict):
+        return None
+    verdict = parsed.get("verdict")
+    if verdict not in ("PASS", "FAIL"):
+        return None
+    violations = parsed.get("violations") or []
+    if not isinstance(violations, list):
+        violations = []
+    if verdict == "FAIL" and not violations:
+        return None  # FAIL without cited evidence is invalid
+    return {"verdict": verdict, "violations": violations,
+            "revision_instructions": str(parsed.get("revision_instructions", ""))}
+
+
+def _editorial_review_call(articles: list[dict], candidates: list[dict],
+                           checklist_text: str, provider: str = None,
+                           timeout: int = 120) -> dict:
+    """One editorial-review LLM call. Returns a validated verdict dict.
+
+    Same provider machinery as llm_curate; up to 3 attempts on retryable
+    failures. Raises CuratorError when no review can be produced — the
+    orchestrator converts that into verdict ERROR (the review is mandatory,
+    R7: no silent skip).
+    """
+    if provider is None:
+        provider = default_provider()
+    prov = get_provider(provider)
+    api_key = _resolve_curation_api_key(provider)
+    base_url = prov["base_url"]
+    model = prov["model"]
+    max_tokens = prov["max_tokens"]
+    api_format = prov["api"]
+    auth_header = prov["auth_header"]
+
+    selected_keys = {a.get("filepath") for a in articles}
+    unselected = [c for c in candidates if c.get("filepath") not in selected_keys][:10]
+
+    selected_blocks = []
+    for i, art in enumerate(articles, 1):
+        src = _source_identity(art)
+        reason = str(art.get("_curation_reason", ""))[:120]
+        selected_blocks.append(f"[{i}] {art.get('title', '')} | 来源: {src} | 理由: {reason}")
+    unselected_blocks = []
+    for i, art in enumerate(unselected, 1):
+        score = art.get("overall_score") or art.get("quality_score") or 0
+        unselected_blocks.append(f"[{i}] {art.get('title', '')} (score={score:.2f})")
+
+    user_prompt = (
+        f"今日 digest 草稿共 {len(articles)} 篇；未入选高分候选 {len(unselected)} 篇（用于机会成本对照）。\n"
+        "请按评审清单逐条审计，返回 JSON：\n"
+        '{"verdict": "PASS" 或 "FAIL", "violations": [{"check": "检查项名", "detail": "违规明细"}], '
+        '"revision_instructions": "FAIL 时的修订指令；PASS 时留空"}\n'
+        "PASS 仅当所有检查项通过；FAIL 时 violations 必须逐条引用具体条目。\n"
+        "\n--- 评审清单 ---\n" + checklist_text +
+        "\n\n--- 草稿条目 ---\n" + ("\n".join(selected_blocks) or "（空）") +
+        "\n\n--- 未入选高分候选 ---\n" + ("\n".join(unselected_blocks) or "（无）")
+    )
+
+    if api_format == "anthropic":
+        url = f"{base_url}/v1/messages"
+        payload = {"model": model, "system": _EDITORIAL_REVIEW_SYSTEM_PROMPT,
+                   "messages": [{"role": "user", "content": user_prompt}],
+                   "max_tokens": max_tokens}
+    else:
+        url = f"{base_url}/chat/completions"
+        payload = {"model": model,
+                   "messages": [{"role": "system", "content": _EDITORIAL_REVIEW_SYSTEM_PROMPT},
+                                {"role": "user", "content": user_prompt}],
+                   "max_tokens": max_tokens}
+
+    req = urllib.request.Request(url, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if api_format == "anthropic":
+        req.add_header(auth_header, api_key)
+        req.add_header("anthropic-version", "2023-06-01")
+    else:
+        req.add_header("Authorization", f"Bearer {api_key}")
+
+    data = json.dumps(payload).encode("utf-8")
+    last_error = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, data, timeout=timeout) as resp:
+                result_json = json.loads(resp.read().decode("utf-8"))
+            if api_format == "anthropic":
+                content = "\n".join(b["text"] for b in result_json.get("content", [])
+                                    if b.get("type") == "text")
+            else:
+                content = result_json.get("choices", [{}])[0].get("message", {}).get("content", "")
+            verdict = _parse_review(content)
+            if verdict is not None:
+                return verdict
+            last_error = "reviewer returned invalid JSON"
+        except urllib.error.HTTPError as e:
+            last_error = f"HTTP {e.code}"
+            if e.code == 429 and attempt < 2:
+                time.sleep(min(30 * (attempt + 1), 120))
+                continue
+            if e.code >= 500 and attempt < 2:
+                time.sleep(min(10 * (attempt + 1), 60))
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_error = str(e)[:120]
+    raise CuratorError(f"editorial review failed: {last_error}")
+
+
+def _editorial_review(articles: list[dict], candidates: list[dict],
+                      top_n: int = 10, provider: str = None,
+                      timeout: int = 120) -> tuple:
+    """Mandatory editorial review gate (Bruce, 2026-09-08).
+
+    Second LLM stage: audit the selection draft against
+    checklists/editorial-review.md before the digest may ship.
+
+    - PASS  -> draft ships unchanged
+    - FAIL  -> one revision round (re-selection carrying the reviewer's
+      instructions), then re-review; the revised draft ships only on PASS
+    - ERROR -> review infrastructure failure; generate_digest degrades the
+      digest (visible banner) so it is reported, not pushed. The review is
+      mandatory — failing to review is a push blocker, never a silent skip.
+    """
+    revised = articles
+    try:
+        checklist = _load_editorial_checklist()
+        review = _editorial_review_call(articles, candidates, checklist, provider, timeout)
+    except Exception as e:  # noqa: BLE001 — infra failure must degrade visibly (R7)
+        _log_event("editorial_review", verdict="ERROR", detail=str(e)[:120])
+        return articles, {"verdict": "ERROR",
+                          "violations": [{"check": "评审基础设施", "detail": str(e)[:120]}],
+                          "revision_instructions": ""}
+    if review["verdict"] != "FAIL":
+        return articles, review
+
+    instructions = review.get("revision_instructions", "")
+    _log_event("editorial_review", verdict="FAIL", round=1,
+               violations=len(review.get("violations", [])))
+    try:
+        revised = llm_curate(candidates, top_n=top_n, revision_notes=instructions)
+        review = _editorial_review_call(revised, candidates, checklist, provider, timeout)
+    except Exception as e:  # noqa: BLE001
+        _log_event("editorial_review", verdict="ERROR", stage="revision",
+                   detail=str(e)[:120])
+        return revised, {"verdict": "ERROR",
+                         "violations": [{"check": "修订轮", "detail": str(e)[:120]}],
+                         "revision_instructions": instructions}
+    _log_event("editorial_review", verdict=review.get("verdict"), round=2,
+               violations=len(review.get("violations", [])))
+    return revised, review
+
+
 def generate_digest(
     days: int = 7, top_n: int = 10, use_llm: bool = True
 ) -> str:
@@ -957,7 +1145,8 @@ def generate_digest(
     Silent fallback is forbidden by design.
     """
     _log_event("digest_started", days=days, top_n=top_n, use_llm=use_llm)
-    max_per_source = max(1, int(get_config("curation.max_per_source", 2)))
+    # 2026-09-08: 单源硬上限默认关闭——同源问责由编辑评审关接管；config >0 可重新启用
+    max_per_source = int(get_config("curation.max_per_source", 0))
 
     # Step 1-2: Coarse filter + dedup (returns up to 50 candidates)
     candidates = get_curated_articles(days=days, top_n=50)
@@ -969,10 +1158,12 @@ def generate_digest(
     degraded = False
     degrade_reason = ""
 
-    # Step 3: LLM curation
+    review = {"verdict": "SKIPPED", "violations": []}
+
+    # Step 3: LLM curation + mandatory editorial review gate (2026-09-08, Bruce)
     if use_llm and candidates:
         try:
-            articles = llm_curate(candidates, top_n=top_n, max_per_source=max_per_source)
+            articles = llm_curate(candidates, top_n=top_n)
         except CuratorError as e:
             # ── Visible degradation (NOT silent) ──
             degraded = True
@@ -980,20 +1171,32 @@ def generate_digest(
             _log_event("digest_degraded", reason=degrade_reason,
                        fallback="coarse_filter")
             articles = candidates[:top_n]
+        else:
+            if max_per_source > 0:
+                before_cap = len(articles)
+                articles = _enforce_source_diversity(articles, candidates, top_n, max_per_source)
+                if len(articles) != before_cap:
+                    _log_event("source_diversity_enforced", max_per_source=max_per_source,
+                               before=before_cap, after=len(articles))
+            articles, review = _editorial_review(articles, candidates, top_n=top_n)
+            if review["verdict"] != "PASS":
+                degraded = True
+                details = "; ".join(
+                    f'{v.get("check", "?")}: {str(v.get("detail", ""))[:60]}'
+                    for v in review.get("violations", [])[:2]
+                )
+                degrade_reason = (f"编辑评审{review['verdict']}: {details}"
+                                  if details else f"编辑评审{review['verdict']}")
+                _log_event("digest_degraded", reason=degrade_reason,
+                           stage="editorial_review", articles=len(articles))
     else:
         if not use_llm:
             degraded = True
             degrade_reason = "LLM 精选已禁用 (--no-llm)"
         articles = candidates[:top_n]
 
-    before_cap = len(articles)
-    articles = _enforce_source_diversity(articles, candidates, top_n, max_per_source)
-    if len(articles) != before_cap:
-        _log_event("source_diversity_enforced", max_per_source=max_per_source,
-                   before=before_cap, after=len(articles))
-
     div = _source_diversity(articles)
-    _log_event("digest_done", articles=len(articles),
+    _log_event("digest_done", articles=len(articles), review=review.get("verdict"),
                unique_sources=div["unique_sources"],
                max_source_ratio=div["max_source_ratio"],
                simpson_d=div["simpson_d"],

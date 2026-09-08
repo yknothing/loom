@@ -35,6 +35,16 @@ from ingest.task_queue import TaskQueue
 import curator
 
 
+@pytest.fixture(autouse=True)
+def _editorial_review_autopass(monkeypatch):
+    """Default: editorial review auto-PASSes so each test isolates its own concern.
+
+    TestEditorialReview overrides this with its own patches.
+    """
+    monkeypatch.setattr(curator, "_editorial_review_call", lambda *a, **k: {
+        "verdict": "PASS", "violations": [], "revision_instructions": ""})
+
+
 # ═══════════════════════════════════════════════════════════
 # FIXTURES
 # ═══════════════════════════════════════════════════════════
@@ -661,32 +671,30 @@ class TestEffectiveScore:
 # 8. TOP-10 ENFORCEMENT — NO FEWER THAN REQUESTED
 # ═══════════════════════════════════════════════════════════
 
-class TestTop10Enforcement:
-    """Verify the curation prompt forces selecting exactly N articles.
+class TestCurationPromptSpec:
+    """Verify the curation prompt encodes editorial selection, not quota.
 
-    2026-06-25 incident: LLM selected only 7 out of 50 candidates.
-    The prompt said '可以少选，宁缺毋滥' which gave the LLM permission
-    to return fewer than requested. This is a correctness bug disguised
-    as a design choice.
+    History: 2026-06-25 incident forced '必须选满 N 篇' wording after the LLM
+    under-selected; that quota spec institutionalized select-all and caused
+    the 2026-09-08 concentration bug (Simon 5/9). Superseded 2026-09-08
+    (Bruce): selection is editorial judgment — target 5-8, quality governs,
+    and a mandatory editorial review gate audits the draft before shipping.
     """
 
-    def test_prompt_says_must_select_all(self):
-        """The curation prompt must say '必须选满' not '可以少选'."""
+    def test_prompt_editorial_selection_spec(self):
         candidates = [{"title": f"Article {i}", "summary": "x", "category": "ai"} for i in range(20)]
         prompt = curator._build_curation_prompt(candidates, top_n=10)
+        assert "必须选满" not in prompt, "配额措辞已废除（2026-09-08）"
+        assert "全部入选" not in prompt, "select-all 规则已废除（2026-09-08）"
+        assert "5-8" in prompt, "必须声明编辑目标数量区间"
+        assert "可以少选" not in prompt and "宁缺毋滥" not in prompt, "禁用词不得回归"
 
-        assert "必须选满" in prompt, (
-            "Prompt must contain '必须选满' to force full selection. "
-            "The old '可以少选' wording caused the LLM to return only 7 articles."
-        )
-        assert "可以少选" not in prompt, (
-            "Prompt must NOT contain '可以少选' — this gave the LLM permission "
-            "to return fewer than requested."
-        )
-        assert "宁缺毋滥" not in prompt, (
-            "Prompt must NOT contain '宁缺毋滥' — this was abused as cover for "
-            "a selection bug. Force selection of N articles."
-        )
+    def test_prompt_carries_revision_notes(self):
+        """复审重选时，prompt 必须携带评审修订指令。"""
+        candidates = [{"title": "Test", "summary": "x", "category": "ai"}]
+        prompt = curator._build_curation_prompt(candidates, top_n=10,
+                                                revision_notes="删掉第3篇，补一篇深度分析")
+        assert "删掉第3篇" in prompt, "重选时 prompt 必须携带评审修订指令"
 
     def test_prompt_requests_chinese_title(self):
         """The prompt must ask for chinese_title field."""
@@ -988,7 +996,82 @@ class TestSourceDiversityCap:
             "Backfilled entries must use the hidden '补充入选' reason convention"
         )
 
-    def test_prompt_declares_per_source_cap(self):
+    def test_prompt_same_source_editorial_rule(self):
         prompt = curator._build_curation_prompt(
-            [{"title": "T", "summary": "x", "category": "ai"}], top_n=10, max_per_source=2)
-        assert "最多选 2 篇" in prompt, "Curation prompt must declare the hard per-source cap"
+            [{"title": "T", "summary": "x", "category": "ai"}], top_n=10)
+        assert "逐篇比较" in prompt, "同源多篇必须逐篇比较择优（编辑判断，非算术上限）"
+
+
+class TestEditorialReview:
+    """2026-09-08 Bruce: 必须执行的专业评审关。
+
+    - 选稿草稿推送前必须过 checklists/editorial-review.md 审计
+    - FAIL → 携带评审指令重选一轮 → 复审；仍 FAIL → 降级不推送
+    - 评审基础设施故障 → 显式降级（评审是强制的，不是可选的）
+    """
+
+    @staticmethod
+    def _arts(n=3):
+        return [{"title": f"T{i}", "filepath": f"/tmp/t{i}.md", "quality_score": 0.8}
+                for i in range(n)]
+
+    def test_pass_returns_articles_unchanged(self, monkeypatch):
+        captured = {}
+        def fake_call(articles, candidates, checklist, provider=None, timeout=120):
+            captured["checklist"] = checklist
+            return {"verdict": "PASS", "violations": [], "revision_instructions": ""}
+        monkeypatch.setattr(curator, "_editorial_review_call", fake_call)
+        arts = self._arts()
+        result, review = curator._editorial_review(arts, list(arts))
+        assert result == arts and review["verdict"] == "PASS"
+        assert "编辑部评审清单" in captured["checklist"], "评审必须加载 editorial-review.md"
+
+    def test_fail_triggers_revision_with_instructions(self, monkeypatch):
+        seq = [
+            {"verdict": "FAIL",
+             "violations": [{"check": "独立价值", "detail": "理由空泛"}],
+             "revision_instructions": "删掉第3篇，补一篇深度分析"},
+            {"verdict": "PASS", "violations": [], "revision_instructions": ""},
+        ]
+        monkeypatch.setattr(curator, "_editorial_review_call", lambda *a, **k: seq.pop(0))
+        revised = [{"title": "better", "filepath": "/tmp/b.md"}]
+        captured = {}
+        def fake_llm(*args, **kwargs):
+            captured.update(kwargs)
+            return revised
+        monkeypatch.setattr(curator, "llm_curate", fake_llm)
+        arts = self._arts(3)
+        result, review = curator._editorial_review(arts, list(arts), top_n=10)
+        assert result == revised and review["verdict"] == "PASS"
+        assert "删掉第3篇" in captured.get("revision_notes", ""), "重选必须携带评审修订指令"
+
+    def test_double_fail_returns_fail_verdict(self, monkeypatch):
+        fail = {"verdict": "FAIL",
+                "violations": [{"check": "同源问责", "detail": "Simon x4 无问责"}],
+                "revision_instructions": "重选"}
+        monkeypatch.setattr(curator, "_editorial_review_call", lambda *a, **k: dict(fail))
+        monkeypatch.setattr(curator, "llm_curate", lambda *a, **k: self._arts(2))
+        arts = self._arts(3)
+        result, review = curator._editorial_review(arts, list(arts), top_n=10)
+        assert review["verdict"] == "FAIL"
+
+    def test_review_infra_failure_is_visible_error(self, monkeypatch):
+        def boom(*a, **k):
+            raise curator.CuratorError("api down")
+        monkeypatch.setattr(curator, "_editorial_review_call", boom)
+        result, review = curator._editorial_review(self._arts(2), list(self._arts(2)))
+        assert review["verdict"] == "ERROR"
+        assert "api down" in review["violations"][0]["detail"]
+
+    def test_generate_digest_degrades_on_review_fail(self, monkeypatch):
+        pool = [{"title": f"A{i}", "filepath": f"/tmp/g{i}.md", "summary": "s",
+                 "category": "ai", "pub_date": "2026-09-08",
+                 "quality_score": 0.9} for i in range(6)]
+        monkeypatch.setattr(curator, "get_curated_articles", lambda *a, **k: pool)
+        monkeypatch.setattr(curator, "llm_curate", lambda *a, **k: pool[:4])
+        monkeypatch.setattr(curator, "_editorial_review_call",
+                            lambda *a, **k: {"verdict": "FAIL",
+                                             "violations": [{"check": "重复互文", "detail": "两篇同事件"}],
+                                             "revision_instructions": "合并"})
+        digest = curator.generate_digest(days=7, top_n=10, use_llm=True)
+        assert "编辑评审" in digest and "⚠️" in digest, "评审 FAIL 必须= 降级不可推送"
