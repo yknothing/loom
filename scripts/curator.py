@@ -28,6 +28,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from urllib.parse import urlparse
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -44,6 +45,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from ingest.task_queue import TaskQueue
 from ingest.config import db_path, data_dir
+from ingest.config import get as get_config
 
 DB_PATH = db_path()
 DIGEST_STATE_PATH = data_dir() / "digest-state.json"
@@ -448,7 +450,7 @@ def _source_diversity(articles: list[dict]) -> dict:
 
     sources = Counter()
     for art in articles:
-        src = _resolve_source(art.get("filepath", ""))
+        src = _source_identity(art)
         sources[src] += 1
 
     n = len(articles)
@@ -489,6 +491,69 @@ def _url_from_frontmatter(filepath: str) -> str:
     return ""
 
 
+def _source_identity(art: dict) -> str:
+    """True source of an article: its URL domain, falling back to feed name.
+
+    Feed names are unreliable for link blogs (e.g. Daring Fireball): their
+    feed items point to articles living on other sites (birchtree.me,
+    trackables.app, ...). The URL domain is the real source — what diversity
+    metrics and per-source capping must count. Returns "" when neither the
+    URL nor a feed name is available.
+    """
+    url = art.get("url") or _url_from_frontmatter(art.get("filepath", ""))
+    if url:
+        try:
+            netloc = urlparse(url).netloc.lower().split(":")[0]
+        except ValueError:
+            netloc = ""
+        if netloc:
+            return netloc[4:] if netloc.startswith("www.") else netloc
+    return _resolve_source(art.get("filepath", ""))
+
+
+def _enforce_source_diversity(selected: list[dict], pool: list[dict],
+                              top_n: int, max_per_source: int) -> list[dict]:
+    """Hard per-source cap on the final selection, with score-ordered backfill.
+
+    The prompt's soft source-diversity guidance loses to 'must fill top_n'
+    when a prolific source dominates the candidate pool (2026-09-08: 5/9
+    articles from simonwillison.net). This is the deterministic guarantee
+    the prompt cannot provide.
+
+    - Walk `selected` in rank order, keep articles while their source
+      (URL domain) is under `max_per_source`.
+    - Backfill from `pool` (score-ordered, includes `selected`) until
+      `top_n`, respecting the same cap.
+    - Backfilled entries get _curation_reason='补充入选' (hidden in the
+      digest by the existing display filter).
+    - If no eligible backfill candidate remains, the capped size is the
+      final size: the diversity cap is a hard constraint and wins over
+      the top_n target.
+    """
+    kept: list[dict] = []
+    counts: dict[str, int] = {}
+    seen: set = set()
+    for art in selected:
+        seen.add(art.get("filepath") or id(art))
+        src = _source_identity(art)
+        if counts.get(src, 0) < max_per_source:
+            kept.append(art)
+            counts[src] = counts.get(src, 0) + 1
+    for art in pool:
+        if len(kept) >= top_n:
+            break
+        key = art.get("filepath") or id(art)
+        if key in seen:
+            continue
+        src = _source_identity(art)
+        if counts.get(src, 0) < max_per_source:
+            art["_curation_reason"] = "补充入选"
+            kept.append(art)
+            counts[src] = counts.get(src, 0) + 1
+            seen.add(key)
+    return kept
+
+
 def _format_digest(articles: list[dict], subtitle: str,
                    degraded: bool = False, degrade_reason: str = "") -> str:
     """Format a list of articles into a concise digest string.
@@ -511,7 +576,7 @@ def _format_digest(articles: list[dict], subtitle: str,
     lines.append(f"_{subtitle} | Top {len(articles)}_")
 
     for i, art in enumerate(articles, 1):
-        source = _resolve_source(art.get("filepath", ""))
+        source = _source_identity(art)
         source_attr = f" — {source}" if source else ""
 
         # Prefer LLM-generated Chinese title; fall back to original
@@ -561,7 +626,7 @@ For each selected article, provide a concise reason in Chinese explaining why it
 Output strictly as JSON, no markdown fences, no extra text."""
 
 
-def _build_curation_prompt(candidates: list[dict], top_n: int) -> str:
+def _build_curation_prompt(candidates: list[dict], top_n: int, max_per_source: int = 2) -> str:
     """Build a structured prompt for LLM curation with 5-dim scores."""
     lines = [
         f"从以下 {len(candidates)} 篇候选文章中选出最值得阅读的文章，必须选满 {top_n} 篇。",
@@ -570,6 +635,7 @@ def _build_curation_prompt(candidates: list[dict], top_n: int) -> str:
         "",
         "⚠️ 硬性规则：",
         "- 同一事件/话题最多只选1篇（如多篇报道同一新闻，选质量最高的一篇，其余跳过）",
+        f"- 同一来源（按文章所属网站域名计）最多选 {max_per_source} 篇；超出时跳过，优先保证来源多样性",
         "- 优先选择有深度分析和独到见解的文章，而非纯新闻报道或表面资讯",
         "- 优先选择受众面广、有普遍参考价值的文章",
         "- 避免选择过于小众、受众极窄的细节改进类文章（如某个小工具的 UI 微调）",
@@ -674,6 +740,7 @@ def llm_curate(
     top_n: int = 10,
     provider: str = None,
     timeout: int = 120,
+    max_per_source: int = 2,
 ) -> list[dict]:
     """Use LLM to curate the final reading list from coarse-filtered candidates.
 
@@ -714,7 +781,7 @@ def llm_curate(
     _log_event("curation_started", candidates=len(candidates),
                top_n=top_n, provider=provider, model=model)
 
-    user_prompt = _build_curation_prompt(candidates, top_n)
+    user_prompt = _build_curation_prompt(candidates, top_n, max_per_source=max_per_source)
 
     if api_format == "anthropic":
         url = f"{base_url}/v1/messages"
@@ -890,6 +957,7 @@ def generate_digest(
     Silent fallback is forbidden by design.
     """
     _log_event("digest_started", days=days, top_n=top_n, use_llm=use_llm)
+    max_per_source = max(1, int(get_config("curation.max_per_source", 2)))
 
     # Step 1-2: Coarse filter + dedup (returns up to 50 candidates)
     candidates = get_curated_articles(days=days, top_n=50)
@@ -904,7 +972,7 @@ def generate_digest(
     # Step 3: LLM curation
     if use_llm and candidates:
         try:
-            articles = llm_curate(candidates, top_n=top_n)
+            articles = llm_curate(candidates, top_n=top_n, max_per_source=max_per_source)
         except CuratorError as e:
             # ── Visible degradation (NOT silent) ──
             degraded = True
@@ -917,6 +985,12 @@ def generate_digest(
             degraded = True
             degrade_reason = "LLM 精选已禁用 (--no-llm)"
         articles = candidates[:top_n]
+
+    before_cap = len(articles)
+    articles = _enforce_source_diversity(articles, candidates, top_n, max_per_source)
+    if len(articles) != before_cap:
+        _log_event("source_diversity_enforced", max_per_source=max_per_source,
+                   before=before_cap, after=len(articles))
 
     div = _source_diversity(articles)
     _log_event("digest_done", articles=len(articles),

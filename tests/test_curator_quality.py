@@ -873,3 +873,122 @@ class TestDigestHyperlinks:
         assert "**1. 中文标题**" in digest, (
             "Missing file must degrade to plain text, not crash"
         )
+
+
+class TestSourceIdentity:
+    """Verify source identity = article URL domain, not feed name.
+
+    2026-09-08 Bruce (内容集中度过高): Daring Fireball is a link blog — its
+    feed items point to birchtree.me / trackables.app / mckinleysymbols.com.
+    Feed-name-based sources mislabel the digest AND corrupt diversity metrics
+    (09-07 "DF 6/10" was actually 6 distinct sites).
+    """
+
+    def _write(self, tmp_path, name, frontmatter):
+        fp = tmp_path / name
+        fp.write_text(f"---\n{frontmatter}\n---\n\n# t\n")
+        return {"filepath": str(fp)}
+
+    def test_identity_is_url_domain(self, tmp_path):
+        art = self._write(tmp_path, "a.md",
+                          "source: Daring Fireball\nurl: https://birchtree.me/blog/x\ndate: 2026-09-08")
+        assert curator._source_identity(art) == "birchtree.me"
+
+    def test_identity_strips_www(self, tmp_path):
+        art = self._write(tmp_path, "b.md",
+                          "source: S\nurl: https://www.simonwillison.net/2026/x\ndate: 2026-09-08")
+        assert curator._source_identity(art) == "simonwillison.net"
+
+    def test_identity_falls_back_to_feed_without_url(self, tmp_path):
+        art = self._write(tmp_path, "c.md", "source: Daring Fireball\ndate: 2026-09-08")
+        assert curator._source_identity(art) == "Daring Fireball"
+
+    def test_identity_empty_for_missing_file(self):
+        assert curator._source_identity({"filepath": "/nonexistent/x.md"}) == ""
+
+
+class TestSourceDiversityCap:
+    """2026-09-08 Bruce: 单一来源文章过多（Simon Willison 5/9、DF 虚标 6/10）。
+
+    Invariants:
+    - No source (URL domain) exceeds max_per_source in the final list
+    - LLM rank order preserved for kept items; backfill from score-ordered pool
+    - Diversity metrics + digest attribution use the domain identity
+    """
+
+    @pytest.fixture
+    def make_article(self, tmp_path):
+        counter = {"n": 0}
+        rss_dir = tmp_path / "raw" / "rss"
+        rss_dir.mkdir(parents=True, exist_ok=True)
+
+        def _make(domain, feed="Test Feed"):
+            counter["n"] += 1
+            n = counter["n"]
+            fp = rss_dir / f"2026-09-08-art{n}.md"
+            fp.write_text(
+                f"---\nsource: {feed}\nurl: https://{domain}/post{n}\n"
+                f"date: 2026-09-08\n---\n\n# Article {n}\n"
+            )
+            return {
+                "title": f"Article {n}", "title_zh": "", "summary": f"Summary {n}",
+                "category": "ai", "pub_date": "2026-09-08", "tags": [],
+                "key_insights": [], "filepath": str(fp), "quality_score": 0.8,
+            }
+        return _make
+
+    def test_metrics_count_domains_not_feed_names(self, make_article):
+        arts = [make_article("birchtree.me", feed="Daring Fireball"),
+                make_article("trackables.app", feed="Daring Fireball"),
+                make_article("mckinleysymbols.com", feed="Daring Fireball")]
+        div = curator._source_diversity(arts)
+        assert div["unique_sources"] == 3, (
+            "Same-feed items from different sites must count as distinct sources"
+        )
+
+    def test_digest_attribution_shows_domain(self, make_article):
+        art = make_article("birchtree.me", feed="Daring Fireball")
+        digest = curator._format_digest([art], subtitle="测试")
+        assert "— birchtree.me" in digest, (
+            "Digest must show the real site, not the link-blog feed name"
+        )
+        assert "— Daring Fireball" not in digest
+
+    def test_cap_limits_overrepresented_source(self, make_article):
+        simon = [make_article("simonwillison.net") for _ in range(5)]
+        others = [make_article(d) for d in ("krebsonsecurity.com", "danluu.com", "matklad.github.io")]
+        extra = [make_article(d) for d in ("jeffgeerling.com", "bernsteinbear.com")]
+        selected = simon + others  # LLM rank order: 5 simon first, then others
+        pool = selected + extra
+        result = curator._enforce_source_diversity(selected, pool, top_n=6, max_per_source=2)
+        domains = [curator._source_identity(a) for a in result]
+        assert len(result) == 6, "Backfill must refill to top_n from unselected pool"
+        assert domains.count("simonwillison.net") == 2, "Hard cap: max 2 per source"
+        assert result[0] is simon[0] and result[1] is simon[1], "Kept items preserve LLM rank order"
+        assert "jeffgeerling.com" in domains, "Backfill draws from unselected pool"
+        assert "bernsteinbear.com" not in domains, "Backfill stops at top_n"
+
+    def test_cap_prefers_fewer_over_concentrated(self, make_article):
+        arts = [make_article("simonwillison.net") for _ in range(5)]
+        pool = arts + [make_article("simonwillison.net")]
+        result = curator._enforce_source_diversity(arts, pool, top_n=6, max_per_source=2)
+        assert len(result) == 2, "No eligible backfill → return fewer articles, never break the cap"
+
+    def test_cap_noop_when_under_limit(self, make_article):
+        arts = [make_article(d) for d in ("a.com", "b.com", "c.com")]
+        result = curator._enforce_source_diversity(arts, list(arts), top_n=3, max_per_source=2)
+        assert result == arts
+
+    def test_backfill_marks_reason(self, make_article):
+        simon = [make_article("simonwillison.net") for _ in range(3)]
+        extra = [make_article("danluu.com")]
+        result = curator._enforce_source_diversity(simon, simon + extra, top_n=2, max_per_source=1)
+        assert len(result) == 2
+        assert result[1]["_curation_reason"] == "补充入选", (
+            "Backfilled entries must use the hidden '补充入选' reason convention"
+        )
+
+    def test_prompt_declares_per_source_cap(self):
+        prompt = curator._build_curation_prompt(
+            [{"title": "T", "summary": "x", "category": "ai"}], top_n=10, max_per_source=2)
+        assert "最多选 2 篇" in prompt, "Curation prompt must declare the hard per-source cap"

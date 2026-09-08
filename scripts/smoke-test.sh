@@ -200,6 +200,31 @@ print(f'{blanks}/{len(entries)}')
     fi
 fi
 
+# ── Semantic check 5: Source diversity — domain identity + per-source cap ──
+# (2026-09-08 incident: Simon Willison 5/9; Daring Fireball link-blog items mislabeled)
+if python3 -c "
+import pathlib, sys, tempfile
+sys.path.insert(0, '$SCRIPT_DIR')
+import curator
+d = pathlib.Path(tempfile.mkdtemp())
+def make(name, feed, url):
+    f = d / name
+    f.write_text('---\nsource: ' + feed + '\nurl: ' + url + '\ndate: 2026-09-08\n---\n\n# t\n')
+    return {'title': name, 'summary': 's', 'category': 'ai', 'filepath': str(f)}
+arts = [make('a' + str(i) + '.md', 'Daring Fireball', 'https://' + dom + '/p' + str(i))
+        for i, dom in enumerate(['birchtree.me', 'trackables.app', 'mckinleysymbols.com'], 1)]
+assert curator._source_diversity(arts)['unique_sources'] == 3, 'domain identity broken'
+simon = [make('s' + str(i) + '.md', 'Simon Willison', 'https://simonwillison.net/' + str(i)) for i in range(5)]
+other = make('o.md', 'Dan Luu', 'https://danluu.com/x')
+result = curator._enforce_source_diversity(simon, simon + [other], top_n=5, max_per_source=2)
+doms = [curator._source_identity(a) for a in result]
+assert doms.count('simonwillison.net') <= 2, 'per-source cap broken: ' + repr(doms)
+" 2>/dev/null; then
+    pass "Source diversity: domain identity + per-source cap"
+else
+    fail "Source diversity cap broken"
+fi
+
 # Check digest-state freshness
 STATE_FILE="$LOOM_ROOT/../TechLoom/data/digest-state.json"
 if [ -f "$STATE_FILE" ]; then
