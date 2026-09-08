@@ -84,10 +84,7 @@ feeds:
     category: engineering
     priority: medium
 
-  - name: Rachel by the Bay
-    url: https://rachelbythebay.com/w/atom.xml
-    category: engineering
-    priority: medium
+  # rachelbythebay.com SSL 握手被掐断（代理/直连均不可达），2023-10 起断供 — 2026-09-08 移除；代理规则调整后可恢复
 
   - name: Bernstein Bear (Max Bernstein)
     url: https://bernsteinbear.com/feed.xml

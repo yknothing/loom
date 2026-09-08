@@ -225,6 +225,42 @@ else
     fail "Source diversity cap broken"
 fi
 
+# ── Semantic check 6: Feed health — zero-output sources in last 14 days ──
+# (2026-09-08: Rachel by the Bay broken since 2023-10, unnoticed for 2 years)
+ZERO_FEEDS=$(python3 - "$LOOM_ROOT" <<'PYEOF'
+import pathlib, re, datetime, sys, yaml
+root = pathlib.Path(sys.argv[1])
+cfg = yaml.safe_load(open(root / "config" / "rss-feeds.yml"))
+names = [f["name"] for f in cfg.get("feeds", [])]
+data_cfg = yaml.safe_load(open(root / "config" / "loom.yml")) or {}
+raw = pathlib.Path(data_cfg.get("data", {}).get("raw_dir", str(root / ".." / "TechLoom" / "raw"))) / "rss"
+today = datetime.date.today()
+recent = set()
+for f in raw.glob("*.md"):
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", f.name)
+    if not m:
+        continue
+    try:
+        d = datetime.date.fromisoformat(m.group(1))
+    except ValueError:
+        continue
+    if (today - d).days <= 14:
+        head = f.open(encoding="utf-8", errors="ignore").read(400)
+        mm = re.search(r"^source:\s*(.+)$", head, re.M)
+        if mm:
+            recent.add(mm.group(1).strip())
+dead = [n for n in names if n not in recent]
+print(",".join(dead) if dead else "OK")
+PYEOF
+) || ZERO_FEEDS="ERROR"
+if [ "$ZERO_FEEDS" = "OK" ]; then
+    pass "Feed health: all sources produced in last 14d"
+elif [ "$ZERO_FEEDS" = "ERROR" ]; then
+    warn "Feed health check failed to run"
+else
+    warn "Feed health: 14d zero-output sources: $ZERO_FEEDS"
+fi
+
 # Check digest-state freshness
 STATE_FILE="$LOOM_ROOT/../TechLoom/data/digest-state.json"
 if [ -f "$STATE_FILE" ]; then
