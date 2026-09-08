@@ -1,0 +1,90 @@
+# 候选源清单（2026-09-08 逐个验活通过）——启用等成本批准
+# 启用方式：逐条移入 rss-feeds.yml 的 feeds: 列表；建议分批（每周 ≤8 个）
+# 成本提示：全量启用后日抓取 40-60 篇，摄入 LLM 调用 ×3-4（zai 配额）
+
+feeds:
+  - name: Stratechery (Ben Thompson)
+    url: https://stratechery.com/feed/
+    category: tech
+    priority: medium
+
+  - name: Paul Graham Essays
+    url: http://www.aaronsw.com/2002/feeds/pgessays.rss
+    category: tech
+    priority: medium
+
+  - name: Netflix Tech Blog
+    url: https://netflixtechblog.com/feed
+    category: engineering
+    priority: medium
+
+  - name: OpenAI News
+    url: https://openai.com/news/rss.xml
+    category: ai
+    priority: medium
+
+  - name: Hugging Face Blog
+    url: https://huggingface.co/blog/feed.xml
+    category: ai
+    priority: medium
+
+  - name: Lilian Weng
+    url: https://lilianweng.github.io/index.xml
+    category: ai
+    priority: medium
+
+  - name: The Morning Paper
+    url: https://blog.acolyer.org/feed/
+    category: engineering
+    priority: medium
+
+  - name: Murat Buffalo
+    url: https://muratbuffalo.blogspot.com/feeds/posts/default
+    category: engineering
+    priority: medium
+
+  - name: Marc Brooker
+    url: https://brooker.co.za/blog/rss.xml
+    category: engineering
+    priority: medium
+
+  - name: Interconnects (Nathan Lambert)
+    url: https://www.interconnects.ai/feed
+    category: ai
+    priority: medium
+
+  - name: Ahead of AI (Sebastian Raschka)
+    url: https://magazine.sebastianraschka.com/feed
+    category: ai
+    priority: medium
+
+  - name: Eugene Yan
+    url: https://eugeneyan.com/rss/
+    category: ai
+    priority: medium
+
+  - name: Chip Huyen
+    url: https://huyenchip.com/feed.xml
+    category: ai
+    priority: medium
+
+  - name: Andrej Karpathy
+    url: https://karpathy.bearblog.dev/feed/
+    category: ai
+    priority: medium
+
+  - name: The Zvi
+    url: https://thezvi.substack.com/feed
+    category: ai
+    priority: medium
+
+  - name: Marginal Revolution
+    url: https://marginalrevolution.com/feed
+    category: tech
+    priority: medium
+
+  - name: Matt Rickard
+    url: https://matt-rickard.com/rss
+    category: engineering
+    priority: medium
+
