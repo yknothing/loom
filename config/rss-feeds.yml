@@ -472,3 +472,7 @@ feeds:
   url: https://ysymyth.github.io/feed.xml
   category: ai
   priority: high
+- name: YDD (Yousa)
+  url: https://yousali.com/index.xml
+  category: tech
+  priority: high
