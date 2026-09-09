@@ -1,5 +1,5 @@
 # Cognitive Flywheel RSS Feeds
-# 2026-09-09: 启用候选池 78 源（Bruce 批准，成本已知：摄入 LLM ×3-4）+ 原 31 源
+# 2026-09-09: 启用候选池 78 源 + Bruce 收藏补充 4 源（高优先级）
 # Based on Karpathy's recommended HN Top 100 blogs
 
 feeds:
@@ -440,3 +440,23 @@ feeds:
   url: https://xania.org/feed
   category: tech
   priority: medium
+- name: Sam Altman
+  url: https://blog.samaltman.com/posts.atom
+  category: ai
+  priority: high
+- name: Tensor Labbet
+  url: https://tensorlabbet.com/atom.xml
+  category: ai
+  priority: high
+- name: Guangzheng Li
+  url: https://guangzhengli.com/rss.xml
+  category: engineering
+  priority: high
+- name: Karpathy github.io
+  url: https://karpathy.github.io/feed.xml
+  category: ai
+  priority: high
+- name: Jason Wei
+  url: https://www.jasonwei.net/blog?format=rss
+  category: ai
+  priority: high
