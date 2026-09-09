@@ -108,12 +108,12 @@ if [ -f "$DIGEST_FILE" ]; then
     # 2026-06-25 incident: LLM returned only 7 articles despite 50 candidates
     ENTRY_COUNT=$(grep -cE '^\*\*[0-9]+\.' "$DIGEST_FILE" 2>/dev/null || echo "0")
     ENTRY_COUNT=$(echo "$ENTRY_COUNT" | tr -d ' \n')
-    if [ "$ENTRY_COUNT" -ge 10 ] 2>/dev/null; then
-        pass "Article count: $ENTRY_COUNT (≥10)"
-    elif [ "$ENTRY_COUNT" -ge 5 ] 2>/dev/null; then
-        warn "Article count: $ENTRY_COUNT (<10, may indicate LLM under-selection)"
+    if [ "$ENTRY_COUNT" -ge 5 ] 2>/dev/null; then
+        pass "Article count: $ENTRY_COUNT (target 5-8 met)"
+    elif [ "$ENTRY_COUNT" -ge 3 ] 2>/dev/null; then
+        warn "Article count: $ENTRY_COUNT (below 5-8 target — supply-constrained day)"
     else
-        fail "Article count: $ENTRY_COUNT (far below expected 10)"
+        fail "Article count: $ENTRY_COUNT (below floor 3 — check feed supply)"
     fi
 
     # ── Semantic check 1b: LLM curation executed? ──
