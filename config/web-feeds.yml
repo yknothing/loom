@@ -1,0 +1,13 @@
+# 无 RSS 源的网页监测通道（检索抓取）——web-fetch.py 定时抓取
+# 新链接 → raw/web/ → 正常摄入流程。低频：随每日 pipeline 触发（≤2 次/天），不对站点造成压力
+# 机制（Bruce 2026-09-09 提议的"引文式发掘"配套）：无 feed 的站点用页面链接监测代替 RSS
+web_watches:
+  - name: Weiyan Shi
+    pages:
+      - https://wyshi.github.io/
+      - https://wyshi.github.io/research.html
+    # 只关注论文类链接（arxiv/pdf/openreview/aclanthology），导航链接忽略
+    link_include: "arxiv\\.org|\\.pdf|openreview\\.net|aclanthology\\.org"
+    category: ai
+    priority: high
+    fetch_content: true

@@ -285,6 +285,21 @@ def step_fetch_rss() -> bool:
         for line in result.stderr.splitlines()[:5]:
             _log(f"  [stderr] {line}")
 
+    # Step 1b: Web watches — 无 RSS 源检索抓取（非致命；2026-09-09 Bruce 提议）
+    web_cfg = SCRIPTS_DIR.parent / "config" / "web-feeds.yml"
+    if web_cfg.exists():
+        try:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "web-fetch.py")],
+                capture_output=True, text=True, timeout=600,
+            )
+            for line in result.stdout.splitlines()[:10]:
+                _log(f"  {line}")
+            if result.returncode != 0:
+                _log(f"⚠️  Web fetch had errors (rc={result.returncode}), continuing...")
+        except Exception as e:
+            _log(f"⚠️  Web fetch skipped: {e}")
+
     after = len(list(RAW_DIR.glob("*.md"))) if RAW_DIR.exists() else 0
     new_count = after - before
 
