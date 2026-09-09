@@ -464,3 +464,7 @@ feeds:
   url: https://thinkingmachines.ai/index.xml
   category: ai
   priority: high
+- name: Ryo Lu
+  url: https://ryo.lu/journal/rss.xml
+  category: tech
+  priority: high
