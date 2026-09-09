@@ -468,3 +468,7 @@ feeds:
   url: https://ryo.lu/journal/rss.xml
   category: tech
   priority: high
+- name: Shunyu Yao
+  url: https://ysymyth.github.io/feed.xml
+  category: ai
+  priority: high
