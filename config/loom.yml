@@ -5,6 +5,10 @@ data:
   config_dir: /Users/th/GitHub/TechLoom/config
 db_path: /Users/th/GitHub/TechLoom/data/task-queue.db
 log_dir: /Users/th/GitHub/TechLoom/logs
+
+curation:
+  # 单源硬上限：0=关闭（2026-09-08 起同源问责由编辑评审关接管）；>0 启用
+  max_per_source: 0
 providers:
   default: zai
   fallback: sensenova-glm
