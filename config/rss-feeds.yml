@@ -460,3 +460,7 @@ feeds:
   url: https://www.jasonwei.net/blog?format=rss
   category: ai
   priority: high
+- name: Connectionism (Thinking Machines Lab)
+  url: https://thinkingmachines.ai/index.xml
+  category: ai
+  priority: high
