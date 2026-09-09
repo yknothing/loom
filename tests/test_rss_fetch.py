@@ -105,10 +105,11 @@ class TestStripHtml:
 
 class TestFetchFeed:
     def _make_entry(self, title, url, published=None, content=""):
+        from datetime import datetime, timezone, timedelta
         entry = MagicMock()
         entry.title = title
         entry.link = url
-        entry.published = published or "2026-05-30"
+        entry.published = published or (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
         entry.published_parsed = None
         entry.updated_parsed = None
         entry.content = [{"value": content}] if content else None
@@ -183,13 +184,15 @@ class TestFetchFeed:
         assert list(raw.glob("*.md")) == []
 
     def test_filename_collision(self, tmp_path):
+        from datetime import datetime, timezone, timedelta
         raw = tmp_path / "raw"
         raw.mkdir()
-        (raw / "2026-05-30-test-article.md").write_text("---\n---\nExisting")
+        recent = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+        (raw / f"{recent}-test-article.md").write_text("---\n---\nExisting")
 
-        entry = self._make_entry("Test Article", "https://example.com/test", published="2026-05-30")
+        entry = self._make_entry("Test Article", "https://example.com/test")
         import time
-        entry.published_parsed = time.strptime("2026-05-30", "%Y-%m-%d")
+        entry.published_parsed = time.strptime(recent, "%Y-%m-%d")
         feed_obj = self._mock_feed_data([entry])
 
         mock_resp = MagicMock()
@@ -231,3 +234,80 @@ class TestFetchFeed:
 
         assert len(stats["errors"]) > 0
         assert "3 attempts" in stats["errors"][0]
+
+
+class TestSkipStaleEntries:
+    """2026-09-09: 新源首接入只取近期内容——历史库存会爆摄入 LLM 预算。
+
+    78 个新源启用后，OpenAI(486)/HF(860)/PG(219) 等源的历史库存若全部
+    写入 raw/，摄入成本将远超批准的 3-4 倍。30 天新鲜度下限约束首接入。
+    """
+
+    def _feed(self, entries):
+        feed = MagicMock()
+        feed.entries = entries
+        feed.bozo = False
+        return feed
+
+    def _entry(self, title, url, days_old=None):
+        from datetime import datetime, timezone
+        entry = MagicMock()
+        entry.link = url
+        entry.title = title
+        entry.published = ""
+        entry.summary = f"{title} body"
+        entry.get = lambda k, d=None: {"title": title, "link": url, "summary": f"{title} body"}.get(k, d)
+        if days_old is None:
+            entry.published_parsed = None
+        else:
+            from datetime import datetime as dt, timedelta
+            entry.published_parsed = (dt.now(timezone.utc) - timedelta(days=days_old)).timetuple()
+        return entry
+
+    def test_stale_skipped_fresh_kept(self, tmp_path):
+        from datetime import timedelta
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        feed_obj = self._feed([
+            self._entry("Fresh", "https://ex.com/fresh", days_old=2),
+            self._entry("Stale", "https://ex.com/stale", days_old=90),
+        ])
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b"<dummy/>"
+        with patch.object(rss_fetch.urllib.request, "urlopen", return_value=mock_resp), \
+             patch.object(rss_fetch.feedparser, "parse", return_value=feed_obj):
+            config = {"name": "TestFeed", "url": "https://feed.example.com/rss"}
+            stats = rss_fetch.fetch_feed(config, set(), raw)
+
+        assert stats["new"] == 1
+        assert stats["skipped_stale"] == 1
+        files = list(raw.glob("*.md"))
+        assert len(files) == 1
+        assert "Fresh" in files[0].read_text(encoding="utf-8")
+
+    def test_unknown_date_kept(self, tmp_path):
+        from datetime import timedelta
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        feed_obj = self._feed([self._entry("NoDate", "https://ex.com/x", days_old=None)])
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b"<dummy/>"
+        with patch.object(rss_fetch.urllib.request, "urlopen", return_value=mock_resp), \
+             patch.object(rss_fetch.feedparser, "parse", return_value=feed_obj):
+            stats = rss_fetch.fetch_feed({"name": "T", "url": "https://feed.example.com/rss"}, set(), raw)
+
+        assert stats["new"] == 1 and stats["skipped_stale"] == 0
+
+    def test_per_feed_override_allows_backfill(self, tmp_path):
+        from datetime import timedelta
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        feed_obj = self._feed([self._entry("Old", "https://ex.com/old", days_old=90)])
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b"<dummy/>"
+        with patch.object(rss_fetch.urllib.request, "urlopen", return_value=mock_resp), \
+             patch.object(rss_fetch.feedparser, "parse", return_value=feed_obj):
+            config = {"name": "T", "url": "https://feed.example.com/rss", "max_entry_age_days": 365}
+            stats = rss_fetch.fetch_feed(config, set(), raw)
+
+        assert stats["new"] == 1, "max_entry_age_days 覆盖允许按源回填"

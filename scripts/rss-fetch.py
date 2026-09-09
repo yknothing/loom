@@ -102,8 +102,10 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
     url = feed_config["url"]
     category = feed_config.get("category", "general")
     priority = feed_config.get("priority", "medium")
+    # 新源首接入只取近期内容：历史库存全量入库会爆摄入 LLM 预算（2026-09-09，78 新源启用）
+    max_entry_age_days = int(feed_config.get("max_entry_age_days", 30))
 
-    stats = {"name": name, "new": 0, "existing": 0, "errors": []}
+    stats = {"name": name, "new": 0, "existing": 0, "skipped_stale": 0, "errors": []}
 
     max_retries = 3
     retry_delay = 2  # seconds
@@ -202,6 +204,19 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
                 pass
         elif isinstance(published, str) and len(published) >= 10:
             date_str = published[:10]
+
+        # Skip stale entries: newly enabled feeds carry years of backlog, and
+        # ingesting all of it would blow the LLM budget (2026-09-09: 78 new
+        # sources onboarding, approved budget 3-4x — not 50x).
+        try:
+            entry_date = datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            entry_date = None
+        if entry_date is not None:
+            age_days = (datetime.now(timezone.utc) - entry_date.replace(tzinfo=timezone.utc)).days
+            if age_days > max_entry_age_days:
+                stats["skipped_stale"] += 1
+                continue
 
         content = extract_content(entry)
         text_content = strip_html(content) if content else title
