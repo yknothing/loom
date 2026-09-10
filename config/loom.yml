@@ -51,11 +51,6 @@ providers:
     auth_header: Bearer
     key_profile: deepseek
     rpm: 10
-    api: openai
-    auth_header: Bearer
-    key_profile: zai
-    api_key: 0f912574633847a3abe62ad433e84dbf.M3Wv13j7t7Jmh61L
-    rpm: 10
   volcengine-plan:
     base_url: https://ark.cn-beijing.volces.com/api/coding/v3
     model: minimax-m3

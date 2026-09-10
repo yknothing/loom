@@ -6,6 +6,7 @@ Max 梯队（glm-5.3 → deepseek-v4-pro）支援复杂任务（精选/评审）
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
@@ -59,7 +60,8 @@ def test_resolve_tier_explicit(monkeypatch):
 def test_resolve_tier_uses_max_config(monkeypatch):
     monkeypatch.setattr(providers, "max_providers",
                         lambda: [{"provider": "zai", "model": "glm-5.3"}])
-    assert curator._resolve_tier() == [{"provider": "zai", "model": "glm-5.3"}]
+    assert curator._resolve_tier() == [
+        {"name": "zai", "model": "glm-5.3", "reasoning_effort": None}]
 
 
 def test_build_openai_payload_passthrough():
@@ -107,7 +109,8 @@ def test_worker_single_call_passes_reasoning():
 
     worker._single_llm_call(
         "u", "s", "https://x/v1", "m", 100, "openai", "Bearer", "k",
-        opener=fake_open, reasoning_effort="max", thinking="enabled")
+        opener=SimpleNamespace(open=fake_open),
+        reasoning_effort="max", thinking="enabled")
     payload = json.loads(captured["data"])
     assert payload["reasoning_effort"] == "max"
     assert payload["thinking"] == {"type": "enabled"}
