@@ -10,7 +10,11 @@ import os
 import re
 import sys
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+
+_write_lock = threading.Lock()
 from pathlib import Path
 
 import ssl
@@ -152,18 +156,11 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
                 print(f"  ⚠ Attempt {attempt}/{max_retries} failed for {name}: {e}. Retrying in {retry_delay}s...")
                 time.sleep(retry_delay)
             else:
-                # Last resort: try feedparser.parse(url) directly (uses its own HTTP)
-                print(f"  ⚠ urllib failed for {name}. Trying feedparser direct...")
-                try:
-                    feed = feedparser.parse(url)
-                    if feed.entries:
-                        break
-                    else:
-                        stats["errors"].append(f"Failed after {max_retries} attempts + feedparser fallback: {e}")
-                        return stats
-                except Exception as fb_err:
-                    stats["errors"].append(f"Failed after {max_retries} attempts + fallback: {e} / {fb_err}")
-                    return stats
+                stats["errors"].append(
+                    f"Failed after {max_retries} attempts: {e} "
+                    f"(unbounded feedparser fallback removed 2026-09-10: "
+                    f"no-timeout fetch can hang the whole pipeline)")
+                return stats
         except Exception as e:
             stats["errors"].append(f"Unexpected error: {e}")
             return stats
@@ -188,8 +185,14 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
 
         h = url_hash(entry_url)
 
-        if h in existing_hashes:
-            stats["existing"] += 1
+        with _write_lock:
+            if h in existing_hashes:
+                stats["existing"] += 1
+                dup = True
+            else:
+                existing_hashes.add(h)  # 预约，防并发重复
+                dup = False
+        if dup:
             continue
 
         title = getattr(entry, "title", "Untitled")
@@ -229,14 +232,15 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
             print(f"        {entry_url}")
             stats["new"] += 1
         else:
-            filepath = raw_dir / filename
-            # Avoid overwriting
-            counter = 1
-            while filepath.exists():
-                filepath = raw_dir / f"{date_str}-{slug}-{counter}.md"
-                counter += 1
+            with _write_lock:
+                filepath = raw_dir / filename
+                # Avoid overwriting
+                counter = 1
+                while filepath.exists():
+                    filepath = raw_dir / f"{date_str}-{slug}-{counter}.md"
+                    counter += 1
 
-            md_content = f"""---
+                md_content = f"""---
 source: {name}
 url: {entry_url}
 url_hash: {h}
@@ -250,9 +254,8 @@ priority: {priority}
 
 {text_content}
 """
-            filepath.write_text(md_content, encoding="utf-8")
-            stats["new"] += 1
-            existing_hashes.add(h)
+                filepath.write_text(md_content, encoding="utf-8")
+                stats["new"] += 1
 
     return stats
 
@@ -264,6 +267,7 @@ def main():
     parser.add_argument("--config", type=str, default=None, help="Path to config file")
     parser.add_argument("--raw-dir", type=str, default=None, help="Path to raw/rss directory")
     parser.add_argument("--timeout", type=int, default=30, help="HTTP timeout per request in seconds (default: 30)")
+    parser.add_argument("--workers", type=int, default=8, help="并发抓取线程数 (default: 8)")
     args = parser.parse_args()
 
     # Resolve paths relative to script location
@@ -306,23 +310,36 @@ def main():
     total_new = 0
     total_existing = 0
     total_errors = 0
+    results = []
+    print_lock = threading.Lock()
 
-    for i, feed_config in enumerate(feeds, 1):
-        name = feed_config["name"]
-        url = feed_config["url"]
-        print(f"[{i}/{total_feeds}] {name} ({url})")
+    def _run_one(feed_config):
+        return fetch_feed(feed_config, existing_hashes, raw_dir, dry_run=args.dry_run)
 
-        stats = fetch_feed(feed_config, existing_hashes, raw_dir, dry_run=args.dry_run)
+    max_workers = max(1, min(args.workers, total_feeds))
+    print(f"Fetching {total_feeds} feeds with {max_workers} workers...")
 
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_run_one, fc): fc for fc in feeds}
+        for fut in as_completed(futures):
+            fc = futures[fut]
+            try:
+                stats = fut.result()
+            except Exception as e:
+                with print_lock:
+                    print(f"  💥 [{fc['name']}] {type(e).__name__}: {e}")
+                    total_errors += 1
+                continue
+            results.append(stats)
+            with print_lock:
+                print(f"[{fc['name']}] → {stats['new']} new, {stats['existing']} existing")
+                for err in stats.get("errors", []):
+                    print(f"  ⚠ {err}")
+                    total_errors += 1
+
+    for stats in results:
         total_new += stats["new"]
         total_existing += stats["existing"]
-
-        if stats["errors"]:
-            for err in stats["errors"]:
-                print(f"  ⚠ {err}")
-                total_errors += 1
-
-        print(f"  → {stats['new']} new, {stats['existing']} existing")
 
     print(f"\n{'='*40}")
     print(f"Feeds checked: {total_feeds}")

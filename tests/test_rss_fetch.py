@@ -311,3 +311,39 @@ class TestSkipStaleEntries:
             stats = rss_fetch.fetch_feed(config, set(), raw)
 
         assert stats["new"] == 1, "max_entry_age_days 覆盖允许按源回填"
+
+
+class TestConcurrentFetch:
+    """2026-09-10: 118 源扩容后串行抓取超 300s 被杀——并发架构回归。"""
+
+    def _mock_feed_data(self, entries):
+        feed = MagicMock()
+        feed.entries = entries
+        feed.bozo = False
+        return feed
+
+    def test_pool_processes_all_feeds(self, tmp_path):
+        from concurrent.futures import ThreadPoolExecutor
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        feeds = [{"name": f"F{i}", "url": f"https://ex{i}.com/rss",
+                  "category": "tech", "priority": "medium"} for i in range(6)]
+        entries = [MagicMock(link=f"https://ex.com/p{i}", title=f"T{i}",
+                             published="", published_parsed=None,
+                             summary=f"body {i}") for i in range(6)]
+        feed_objs = [self._mock_feed_data(entries[i*2:i*2+2]) for i in range(3)]
+
+        def fake_urlopen(req, timeout=None, context=None):
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = b"<rss/>"
+            return resp
+        with patch.object(rss_fetch.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             patch.object(rss_fetch.feedparser, "parse", side_effect=feed_objs):
+            stats_list = []
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                futs = [ex.submit(rss_fetch.fetch_feed, fc, set(), raw) for fc in feeds]
+                for fut in futs:
+                    stats_list.append(fut.result())
+        assert sum(s["new"] for s in stats_list) == 6
+        assert len(list(raw.glob("*.md"))) == 6

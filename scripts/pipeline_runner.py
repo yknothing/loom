@@ -276,7 +276,7 @@ def step_fetch_rss() -> bool:
     result = subprocess.run(
         [sys.executable, str(SCRIPTS_DIR / "rss-fetch.py"),
          "--timeout", "20", "--raw-dir", str(RAW_DIR)],
-        capture_output=True, text=True, timeout=300,
+        capture_output=True, text=True, timeout=600,
     )
 
     for line in result.stdout.splitlines():
