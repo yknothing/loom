@@ -11,7 +11,14 @@ curation:
   max_per_source: 0
 providers:
   default: zai
-  fallback: sensenova-glm
+  fallback: deepseek
+  # Max 梯队（复杂任务：精选/评审）——顺序即优先顺位（Bruce 2026-09-09）
+  max:
+    - provider: zai
+      model: glm-5.3
+      reasoning_effort: max
+    - provider: deepseek
+      model: deepseek-v4-pro
   sensenova:
     base_url: https://token.sensenova.cn/v1
     model: sensenova-6.7-flash-lite
@@ -32,8 +39,18 @@ providers:
     rpm: 5
   zai:
     base_url: https://open.bigmodel.cn/api/coding/paas/v4
-    model: glm-5.2
-    max_tokens: 131072
+    model: glm-5.3-flash
+    max_tokens: 131072  # 端点输出上限（实测校验）；512K 指模型上下文窗口
+    reasoning_effort: max  # GLM-5.3 支持 low/high/max，显式设置
+    thinking: enabled  # GLM-5.3 强制思考，仅支持 enabled
+  deepseek:
+    base_url: https://api.deepseek.com/v1
+    model: deepseek-v4-flash
+    max_tokens: 8192
+    api: openai
+    auth_header: Bearer
+    key_profile: deepseek
+    rpm: 10
     api: openai
     auth_header: Bearer
     key_profile: zai
@@ -65,10 +82,6 @@ providers:
     key_profile: sensenova
     api_key: sk-APU6oFWYql2hNklFwFKeudWHM3poXnnV
     rpm: 5
-  deepseek:
-    model: deepseek-chat
-    max_tokens: 8192
-    rpm: 10
 pipeline:
   timezone: Asia/Singapore
   digest:

@@ -747,6 +747,37 @@ def _resolve_curation_api_key(provider: str = None) -> str:
         ) from e
 
 
+def _resolve_tier(provider: str = None) -> list:
+    """LLM 调用梯队：显式 provider > 配置 providers.max > 默认 provider。"""
+    from ingest.providers import default_provider, max_providers
+    if provider:
+        return [{"name": provider}]
+    raw = max_providers()
+    tier = [{"name": e["provider"], "model": e.get("model"),
+             "reasoning_effort": e.get("reasoning_effort")} for e in raw]
+    if not tier:
+        tier = [{"name": default_provider()}]
+    return tier
+
+
+def _build_openai_payload(prov: dict, model: str, system_prompt: str,
+                          user_prompt: str, max_tokens: int) -> dict:
+    """OpenAI 格式 payload；按 provider 配置透传 reasoning_effort/thinking。"""
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": max_tokens,
+    }
+    if prov.get("reasoning_effort"):
+        payload["reasoning_effort"] = prov["reasoning_effort"]
+    if prov.get("thinking") == "enabled":
+        payload["thinking"] = {"type": "enabled"}
+    return payload
+
+
 def llm_curate(
     candidates: list[dict],
     top_n: int = 10,
@@ -756,18 +787,29 @@ def llm_curate(
 ) -> list[dict]:
     """Use LLM to curate the final reading list from coarse-filtered candidates.
 
-    Args:
-        candidates: Coarse-filtered articles (max 50) from get_curated_articles().
-        top_n: Number of articles to select.
-        provider: LLM provider name (default: "mimo").
-        timeout: LLM call timeout in seconds.
-
-    Returns:
-        List of article dicts with _curation_rank and _curation_reason added.
-
-    Raises:
-        CuratorError: If API key is unavailable (fail-fast, no silent fallback).
+    2026-09-09 (Bruce): provider 未显式指定时走 Max 梯队（providers.max 顺位，
+    逐个尝试）；全部失败才抛出 CuratorError。
     """
+    tier = _resolve_tier(provider)
+    last_err = None
+    for entry in tier:
+        try:
+            return _llm_curate_once(candidates, top_n, entry, timeout, revision_notes)
+        except CuratorError as e:
+            last_err = e
+            _log_event("curation_tier_fallback", provider=entry.get("name"),
+                       detail=str(e)[:120])
+    raise last_err
+
+
+def _llm_curate_once(
+    candidates: list[dict],
+    top_n: int,
+    entry: dict,
+    timeout: int = 120,
+    revision_notes: str = "",
+) -> list[dict]:
+    """单次 LLM 精选（单一 provider 尝试）。"""
     if not candidates:
         return []
 
@@ -778,20 +820,18 @@ def llm_curate(
     # The LLM prompt already says "候选不足时全部入选" so it won't drop articles.
 
     # ── Pre-condition: API key MUST be available ──
-    from ingest.providers import get_provider, default_provider
-
-    if provider is None:
-        provider = default_provider()
-    prov = get_provider(provider)
-    api_key = _resolve_curation_api_key(provider)
+    from ingest.providers import get_provider
+    name = entry["name"]
+    prov = get_provider(name)
+    api_key = _resolve_curation_api_key(name)
     base_url = prov["base_url"]
-    model = prov["model"]
+    model = entry.get("model") or prov["model"]
     max_tokens = prov["max_tokens"]
     api_format = prov["api"]
     auth_header = prov["auth_header"]
 
     _log_event("curation_started", candidates=len(candidates),
-               top_n=top_n, provider=provider, model=model)
+               top_n=top_n, provider=name, model=model)
 
     user_prompt = _build_curation_prompt(candidates, top_n, revision_notes=revision_notes)
 
@@ -815,6 +855,10 @@ def llm_curate(
             "temperature": 0.3,
             "stream": False,
         }
+        if prov.get("reasoning_effort"):
+            payload["reasoning_effort"] = prov["reasoning_effort"]
+        if prov.get("thinking") == "enabled":
+            payload["thinking"] = {"type": "enabled"}
 
     # ⛔ NEVER use ProxyHandler({}) — Mimo SGP requires system HTTPS_PROXY
     req = urllib.request.Request(url, method="POST")

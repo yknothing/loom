@@ -143,6 +143,8 @@ def _single_llm_call(
     timeout: int = 120,
     opener=None,
     use_cache: bool = False,
+    reasoning_effort: str = None,
+    thinking: str = None,
 ) -> dict:
     """
     Core LLM API call. Returns raw dict with: success, content, input_tokens,
@@ -191,6 +193,10 @@ def _single_llm_call(
             "temperature": 0.3,
             "stream": False,
         }
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        if thinking == "enabled":
+            payload["thinking"] = {"type": "enabled"}
 
     last_error = None
     current_timeout = timeout
@@ -496,6 +502,8 @@ def _long_form_call(
             timeout=timeout,
             opener=opener,
             use_cache=use_cache,
+            reasoning_effort=prov.get("reasoning_effort"),
+            thinking=prov.get("thinking"),
         )
         total_inp += raw_result["input_tokens"]
         total_out += raw_result["output_tokens"]

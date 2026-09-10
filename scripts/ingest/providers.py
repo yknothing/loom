@@ -123,6 +123,27 @@ def default_provider() -> str:
     return loom_config.get("providers.default", "kimi") or "kimi"
 
 
+def fallback_provider():
+    """Name of the configured fallback provider (None when unset)."""
+    return loom_config.get("providers.fallback") or None
+
+
+def max_providers() -> list:
+    """Ordered Max-tier entries from config providers.max.
+
+    Each entry: {provider, model?, reasoning_effort?} — list order is the
+    priority order. The Max tier backs the default/fallback chain for
+    complex tasks (digest curation, editorial review) per Bruce 2026-09-09.
+    """
+    raw = loom_config.get("providers.max") or []
+    out = []
+    for e in raw:
+        if isinstance(e, dict) and e.get("provider"):
+            out.append({k: v for k, v in e.items()
+                        if k in ("provider", "model", "reasoning_effort")})
+    return out
+
+
 def get_provider(name: str) -> dict:
     """Return the merged provider config for ``name``.
 
