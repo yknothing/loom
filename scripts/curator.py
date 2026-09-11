@@ -1052,6 +1052,7 @@ def _editorial_review_call(articles: list[dict], candidates: list[dict],
     R7: no silent skip).
     """
     if provider is None:
+        from ingest.providers import default_provider, get_provider  # 局部导入，与 llm_curate 同模式
         provider = default_provider()
     prov = get_provider(provider)
     api_key = _resolve_curation_api_key(provider)

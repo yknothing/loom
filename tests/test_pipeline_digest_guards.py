@@ -9,6 +9,7 @@ Root causes (systematic-debugging, evidence in logs/pipeline-20260911-080008.log
   real digest.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -47,3 +48,38 @@ def test_real_digest_counts(tmp_path):
     real = tmp_path / "2026-09-11.md"
     real.write_text("🧠 精选\n" + "x" * 2000)
     assert pr._is_real_digest(real) is True
+
+
+def test_editorial_review_resolves_default_provider(monkeypatch):
+    """2026-09-11 晚：_editorial_review_call(provider=None) 直接 NameError
+    （default_provider 未导入）→ 评审门在未显式传 provider 时永远 ERROR。
+    修复后评审函数必须自行解析默认 provider 档位。"""
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "choices": [{"message": {"content": json.dumps({
+                    "verdict": "PASS", "violations": [],
+                    "revision_instructions": "",
+                })}}],
+            }).encode()
+
+    def fake_urlopen(req, data=None, timeout=None):
+        return FakeResp()
+
+    monkeypatch.setattr("ingest.providers.default_provider", lambda: "zai")
+    monkeypatch.setattr("curator._resolve_curation_api_key", lambda p: "test-key")
+    monkeypatch.setattr("curator.urllib.request.urlopen", fake_urlopen)
+
+    import curator
+
+    articles = [{"filepath": "a.md", "title": "Test Title", "url": "https://ex.com/a",
+                 "quality_score": 0.9, "_curation_reason": "core insight"}]
+    _, review = curator._editorial_review(articles, list(articles), top_n=8)
+    assert review["verdict"] == "PASS", review

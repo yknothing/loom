@@ -776,8 +776,11 @@ class TestDigestChineseTitleFormat:
         assert "原文：" in digest, (
             "Must have '原文：' prefix for the original English title"
         )
-        assert "原文：[Building a Stateless Git Server on Object Storage](https://example.com)" in digest, (
-            "Original English title must be hyperlinked"
+        assert "原文：Building a Stateless Git Server on Object Storage" in digest, (
+            "Original English title must be plain text on the 原文 line"
+        )
+        assert "🔗 https://example.com" in digest, (
+            "Bare URL line must exist so copying preserves the link"
         )
 
     def test_short_summary_used_over_db_summary(self, articles_with_chinese_titles):
@@ -860,8 +863,11 @@ class TestDigestHyperlinks:
 
     def test_original_title_hyperlinked(self, article_with_url):
         digest = curator._format_digest(article_with_url, subtitle="测试")
-        assert "原文：[English Title](https://example.com/post)" in digest, (
-            f"Original title must link to URL. Got:\n{digest[:500]}"
+        assert "原文：English Title" in digest, (
+            "Original title must be plain text (Telegram copy drops hyperlink URLs)"
+        )
+        assert "🔗 https://example.com/post" in digest, (
+            "Bare URL line must carry the full link (copy-safe + auto-linked)"
         )
 
     def test_missing_url_degrades_to_plain_text(self, article_without_url):
