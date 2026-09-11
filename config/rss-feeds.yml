@@ -372,10 +372,6 @@ feeds:
   url: https://oldvcr.blogspot.com/feeds/posts/default
   category: tech
   priority: medium
-- name: Paul Graham Essays
-  url: http://www.aaronsw.com/2002/feeds/pgessays.rss
-  category: tech
-  priority: medium
 - name: philiplaine.com
   url: https://philiplaine.com/index.xml
   category: tech

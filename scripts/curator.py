@@ -597,9 +597,12 @@ def _format_digest(articles: list[dict], subtitle: str,
         lines.append("")
         if chinese_title:
             lines.append(f"**{i}. {_link(chinese_title)}**")
-            lines.append(f"原文：{_link(original_title)}{source_attr}")
+            lines.append(f"原文：{original_title}{source_attr}")
         else:
             lines.append(f"**{i}. {_link(original_title)}**{source_attr}")
+        if url:
+            # 裸链接：Telegram 复制文本时超链接 URL 会丢失，裸 URL 既可点又可复制
+            lines.append(f"🔗 {url}")
         if summary:
             lines.append(f"{summary}")
 

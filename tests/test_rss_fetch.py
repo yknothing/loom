@@ -285,8 +285,9 @@ class TestSkipStaleEntries:
         assert len(files) == 1
         assert "Fresh" in files[0].read_text(encoding="utf-8")
 
-    def test_unknown_date_kept(self, tmp_path):
-        from datetime import timedelta
+    def test_undated_entry_skipped(self, tmp_path):
+        """无日期条目必须跳过——2026-09-10 PG 存档 feed 事故：抓取日回退让
+        2005 老文盖上今天的章，直通 digest（vcsqueeze 冲到 Top 1）。"""
         raw = tmp_path / "raw"
         raw.mkdir()
         feed_obj = self._feed([self._entry("NoDate", "https://ex.com/x", days_old=None)])
@@ -296,7 +297,23 @@ class TestSkipStaleEntries:
              patch.object(rss_fetch.feedparser, "parse", return_value=feed_obj):
             stats = rss_fetch.fetch_feed({"name": "T", "url": "https://feed.example.com/rss"}, set(), raw)
 
-        assert stats["new"] == 1 and stats["skipped_stale"] == 0
+        assert stats["new"] == 0 and stats["skipped_undated"] == 1
+        assert list(raw.glob("*.md")) == []
+
+    def test_unparseable_date_string_skipped(self, tmp_path):
+        """日期字符串不可解析（如 'November 2005'）同样按无日期跳过。"""
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        entry = self._entry("WeirdDate", "https://ex.com/w")
+        entry.published = "November 2005"
+        feed_obj = self._feed([entry])
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b"<dummy/>"
+        with patch.object(rss_fetch.urllib.request, "urlopen", return_value=mock_resp), \
+             patch.object(rss_fetch.feedparser, "parse", return_value=feed_obj):
+            stats = rss_fetch.fetch_feed({"name": "T", "url": "https://feed.example.com/rss"}, set(), raw)
+
+        assert stats["skipped_undated"] == 1 and stats["new"] == 0
 
     def test_per_feed_override_allows_backfill(self, tmp_path):
         from datetime import timedelta
@@ -328,8 +345,10 @@ class TestConcurrentFetch:
         raw.mkdir()
         feeds = [{"name": f"F{i}", "url": f"https://ex{i}.com/rss",
                   "category": "tech", "priority": "medium"} for i in range(6)]
+        from datetime import datetime, timezone
+        recent = datetime.now(timezone.utc).timetuple()
         entries = [MagicMock(link=f"https://ex.com/p{i}", title=f"T{i}",
-                             published="", published_parsed=None,
+                             published="", published_parsed=recent,
                              summary=f"body {i}") for i in range(6)]
         feed_objs = [self._mock_feed_data(entries[i*2:i*2+2]) for i in range(3)]
 

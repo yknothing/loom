@@ -109,7 +109,7 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
     # 新源首接入只取近期内容：历史库存全量入库会爆摄入 LLM 预算（2026-09-09，78 新源启用）
     max_entry_age_days = int(feed_config.get("max_entry_age_days", 30))
 
-    stats = {"name": name, "new": 0, "existing": 0, "skipped_stale": 0, "errors": []}
+    stats = {"name": name, "new": 0, "existing": 0, "skipped_stale": 0, "skipped_undated": 0, "errors": []}
 
     max_retries = 3
     retry_delay = 2  # seconds
@@ -196,17 +196,28 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
             continue
 
         title = getattr(entry, "title", "Untitled")
-        published = getattr(entry, "published", today)
-        # Try to extract date from entry
-        date_str = today
+        published = getattr(entry, "published", "")
+        # Extract the entry's own date. Undated entries must NOT inherit the
+        # fetch date — archive feeds (e.g. PG essays from 2005, aaronsw feed)
+        # would pass every freshness gate and pollute the digest
+        # (2026-09-10 incident: "The Venture Capital Squeeze" → Top 1).
+        date_str = None
         published_parsed = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
         if published_parsed:
             try:
                 date_str = time.strftime("%Y-%m-%d", published_parsed)
             except Exception:
-                pass
-        elif isinstance(published, str) and len(published) >= 10:
-            date_str = published[:10]
+                date_str = None
+        if date_str is None and isinstance(published, str) and len(published) >= 10:
+            candidate = published[:10]
+            try:
+                datetime.strptime(candidate, "%Y-%m-%d")
+                date_str = candidate
+            except ValueError:
+                date_str = None
+        if date_str is None:
+            stats["skipped_undated"] += 1
+            continue
 
         # Skip stale entries: newly enabled feeds carry years of backlog, and
         # ingesting all of it would blow the LLM budget (2026-09-09: 78 new
@@ -332,7 +343,7 @@ def main():
                 continue
             results.append(stats)
             with print_lock:
-                print(f"[{fc['name']}] → {stats['new']} new, {stats['existing']} existing")
+                print(f"[{fc['name']}] → {stats['new']} new, {stats['existing']} existing, {stats['skipped_undated']} undated-skip")
                 for err in stats.get("errors", []):
                     print(f"  ⚠ {err}")
                     total_errors += 1
