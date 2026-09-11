@@ -1,0 +1,49 @@
+"""Regression tests for the 2026-09-11 morning digest false-degradation.
+
+Root causes (systematic-debugging, evidence in logs/pipeline-20260911-080008.log):
+- RC1: Smart Runner lock refusal ("already running") was counted as ingest
+  failure -> digest falsely degraded -> push suppressed, even though an
+  external runner was actively draining the same queue (+321 overnight).
+- RC2: the --skip-digest recovery check used bare file existence, so a
+  140-byte degradation stub ("📭 今日无新内容入库") blocked regeneration of a
+  real digest.
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import pipeline_runner as pr
+
+
+def test_lock_refusal_is_not_ingest_failure():
+    """外部 runner 持锁清队列时，晨报的 0 成功不是摄入失败。"""
+    stats = {"done": 0, "failed": 0, "remaining": 142, "external_runner": True}
+    assert pr.derive_ingest_ok(stats) is True
+
+
+def test_partial_invocation_still_degrades():
+    """本次调用真跑了但没清完 → 仍是 partial，必须降级。"""
+    assert pr.derive_ingest_ok({"done": 37, "remaining": 521}) is False
+
+
+def test_full_drain_ok():
+    assert pr.derive_ingest_ok({"done": 321, "remaining": 0}) is True
+
+
+def test_nothing_done_no_external_runner_degrades():
+    assert pr.derive_ingest_ok({"done": 0, "remaining": 142}) is False
+
+
+def test_stub_digest_does_not_count_as_existing(tmp_path):
+    stub = tmp_path / "2026-09-11.md"
+    stub.write_text("📭 今日无新内容入库。")
+    assert pr._is_real_digest(stub) is False
+    assert pr._is_real_digest(tmp_path / "missing.md") is False
+
+
+def test_real_digest_counts(tmp_path):
+    real = tmp_path / "2026-09-11.md"
+    real.write_text("🧠 精选\n" + "x" * 2000)
+    assert pr._is_real_digest(real) is True

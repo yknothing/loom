@@ -341,6 +341,32 @@ def step_enqueue() -> dict:
     return stats
 
 
+def derive_ingest_ok(stats: dict) -> bool:
+    """Ingest verdict for digest degradation.
+
+    Lock refusal (external_runner=True) means another Smart Runner is actively
+    draining the same queue — DB state stays current, NOT an ingest failure
+    (evidence: pipeline-20260911-080008.log, +321 ingested overnight while
+    this run was refused). Partial failure is when THIS invocation finished
+    with articles left over.
+    """
+    if stats.get("external_runner"):
+        return True
+    return stats.get("done", 0) > 0 and stats.get("remaining", 0) == 0
+
+
+def _is_real_digest(path) -> bool:
+    """True only if the file exists with substantive content.
+
+    A degradation stub (📭 今日无新内容入库, ~140 bytes) must not count as
+    "today's digest exists" — otherwise a real digest never regenerates.
+    """
+    try:
+        return path.exists() and path.stat().st_size >= 1000
+    except OSError:
+        return False
+
+
 def step_ingest(pending: int) -> dict:
     """Step 3: Run LLM ingest. Returns stats dict."""
     _log_step(3, 5, f"LLM Ingest ({pending} pending)")
@@ -361,6 +387,7 @@ def step_ingest(pending: int) -> dict:
 
     ingest_rc = -1
     error_msg = None
+    external_runner = False
     try:
         result = subprocess.run(
             ["bash", str(smart_runner)],
@@ -374,6 +401,12 @@ def step_ingest(pending: int) -> dict:
             for line in result.stderr.splitlines()[-10:]:
                 _log(f"  [stderr] {line}")
         ingest_rc = result.returncode
+        # Lock refusal = another Smart Runner is actively draining the same
+        # queue. NOT an ingest failure: DB state stays current, digest can
+        # proceed normally.
+        if "already running" in (result.stdout or ""):
+            external_runner = True
+            _log("  ℹ️  External Smart Runner is draining the queue — not an error")
     except subprocess.TimeoutExpired:
         _log("  ⚠️  Ingest timed out (1h limit) — killing subprocess")
         error_msg = "timeout"
@@ -395,7 +428,8 @@ def step_ingest(pending: int) -> dict:
     _log(f"  Ingest: {before_done} → {after_done} done (+{new_done}) | "
          f"{remaining} remaining | {new_failed} failed")
 
-    stats = {"done": new_done, "failed": new_failed, "remaining": remaining}
+    stats = {"done": new_done, "failed": new_failed, "remaining": remaining,
+             "external_runner": external_runner}
 
     if new_done > 0 and remaining == 0:
         _log("  ✅ Ingest complete")
@@ -1100,8 +1134,7 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                     _log("⚠️  Shutdown before ingest")
                     return 2
                 ingest_stats = step_ingest(pending)
-                ingest_ok = (ingest_stats.get("done", 0) > 0 and
-                             ingest_stats.get("remaining", 0) == 0)
+                ingest_ok = derive_ingest_ok(ingest_stats)
             else:
                 _log("  ⚙️  No pending articles, skipping ingest")
                 _checkpoint("ingest", "completed",
@@ -1125,8 +1158,8 @@ def run_pipeline(resume: bool = False, single_step: str = None,
             # RC1 fix: Check if today's digest is missing — if so, morning run
             # likely failed. Generate digest instead of skipping.
             today_digest_path = WIKI_DIR / "daily" / f"{TZ.now_display().strftime('%Y-%m-%d')}.md"
-            if not today_digest_path.exists():
-                _log("  [STEP:digest/5] Recovery: today's digest missing → generating")
+            if not _is_real_digest(today_digest_path):
+                _log("  [STEP:digest/5] Recovery: today's digest missing or stub → generating")
                 digest_ok = step_digest(ingest_ok, ingest_stats)
                 results["digest"] = digest_ok
                 if not digest_ok:
