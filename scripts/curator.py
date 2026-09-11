@@ -1166,7 +1166,9 @@ def _editorial_review(articles: list[dict], candidates: list[dict],
     _log_event("editorial_review", verdict="FAIL", round=1,
                violations=len(review.get("violations", [])))
     try:
-        revised = llm_curate(candidates, top_n=top_n, revision_notes=instructions)
+        # 修订轮与首轮同 provider：否则 zai 故障时修订轮仍会撞默认档（2026-09-11 夜间事故）
+        revised = llm_curate(candidates, top_n=top_n, provider=provider,
+                             revision_notes=instructions)
         review = _editorial_review_call(revised, candidates, checklist, provider, timeout)
     except Exception as e:  # noqa: BLE001
         _log_event("editorial_review", verdict="ERROR", stage="revision",
