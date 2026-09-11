@@ -83,3 +83,37 @@ def test_editorial_review_resolves_default_provider(monkeypatch):
                  "quality_score": 0.9, "_curation_reason": "core insight"}]
     _, review = curator._editorial_review(articles, list(articles), top_n=8)
     assert review["verdict"] == "PASS", review
+
+
+def test_editorial_review_with_explicit_provider(monkeypatch):
+    """显式 provider 路径（今晚真实再生踩中）：分支内导入导致 get_provider
+    在函数作用域未绑定 -> UnboundLocalError。导入必须在函数顶部无条件执行。"""
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "choices": [{"message": {"content": json.dumps({
+                    "verdict": "PASS", "violations": [],
+                    "revision_instructions": "",
+                })}}],
+            }).encode()
+
+    def fake_urlopen(req, data=None, timeout=None):
+        return FakeResp()
+
+    monkeypatch.setattr("curator._resolve_curation_api_key", lambda p: "test-key")
+    monkeypatch.setattr("curator.urllib.request.urlopen", fake_urlopen)
+
+    import curator
+
+    articles = [{"filepath": "a.md", "title": "Test Title", "url": "https://ex.com/a",
+                 "quality_score": 0.9, "_curation_reason": "core insight"}]
+    _, review = curator._editorial_review(articles, list(articles), top_n=8,
+                                          provider="deepseek")
+    assert review["verdict"] == "PASS", review

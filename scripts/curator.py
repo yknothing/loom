@@ -1051,8 +1051,8 @@ def _editorial_review_call(articles: list[dict], candidates: list[dict],
     orchestrator converts that into verdict ERROR (the review is mandatory,
     R7: no silent skip).
     """
+    from ingest.providers import default_provider, get_provider  # 局部导入：必须无条件，否则条件分支内导入会使名称在整个函数作用域未绑定
     if provider is None:
-        from ingest.providers import default_provider, get_provider  # 局部导入，与 llm_curate 同模式
         provider = default_provider()
     prov = get_provider(provider)
     api_key = _resolve_curation_api_key(provider)
