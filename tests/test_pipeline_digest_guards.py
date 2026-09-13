@@ -85,9 +85,25 @@ def test_editorial_review_resolves_default_provider(monkeypatch):
     assert review["verdict"] == "PASS", review
 
 
-def test_editorial_review_with_explicit_provider(monkeypatch):
-    """显式 provider 路径（今晚真实再生踩中）：分支内导入导致 get_provider
-    在函数作用域未绑定 -> UnboundLocalError。导入必须在函数顶部无条件执行。"""
+def test_curation_prompt_has_topical_anchor_and_tradeoff():
+    """2026-09-10/11 三次主题漂移（Doctorow 商业文两次入选）：选稿 prompt
+    必须包含硬性主题锚与取舍说明要求。"""
+    import curator
+    prompt = curator._build_curation_prompt([{"title": "T"}], top_n=8)
+    assert "主题锚" in prompt
+    assert "AI/科技直接相关" in prompt
+    assert "取舍：" in prompt
+
+
+def test_editorial_checklist_has_topical_item():
+    import curator
+    checklist = curator._load_editorial_checklist()
+    assert "主题锚" in checklist
+
+
+def test_review_input_carries_summary_and_url(monkeypatch):
+    """完整性审计需要评审员亲眼看到四要素（标题/摘要/链接/来源），
+    否则评审永远无法通过完整性检查（2026-09-11 round2 FAIL 教训）。"""
 
     class FakeResp:
         def __enter__(self):
@@ -104,7 +120,10 @@ def test_editorial_review_with_explicit_provider(monkeypatch):
                 })}}],
             }).encode()
 
+    captured = {}
+
     def fake_urlopen(req, data=None, timeout=None):
+        captured["payload"] = json.loads(data.decode("utf-8"))
         return FakeResp()
 
     monkeypatch.setattr("curator._resolve_curation_api_key", lambda p: "test-key")
@@ -113,7 +132,12 @@ def test_editorial_review_with_explicit_provider(monkeypatch):
     import curator
 
     articles = [{"filepath": "a.md", "title": "Test Title", "url": "https://ex.com/a",
-                 "quality_score": 0.9, "_curation_reason": "core insight"}]
+                 "quality_score": 0.9, "_curation_reason": "core insight",
+                 "summary": "test summary body", "pub_date": "2026-09-11"}]
     _, review = curator._editorial_review(articles, list(articles), top_n=8,
                                           provider="deepseek")
     assert review["verdict"] == "PASS", review
+    user_prompt = captured["payload"]["messages"][-1]["content"]
+    assert "摘要: test summary body" in user_prompt
+    assert "链接: https://ex.com/a" in user_prompt
+    assert "发布: 2026-09-11" in user_prompt

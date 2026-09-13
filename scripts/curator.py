@@ -644,11 +644,13 @@ def _build_curation_prompt(candidates: list[dict], top_n: int, revision_notes: s
         f"目标数量：5-8 篇（硬上限 {top_n} 篇）。高质量候选不足 5 篇时，只输出真正达标的条目，并在最后一条的 reason 中注明当日供给状况。",
         "",
         "⚠️ 编辑规则：",
+        "- 主题锚：只选与 AI/科技直接相关的文章；纯商业/政治/社会题材不得入选，除非其论证核心依赖科技或 AI 因素",
         "- 洞察优先：只选有深度分析或独到见解的文章，跳过纯新闻报道和表面资讯",
         "- 同一事件/话题最多只选1篇（多篇报道同一新闻时，选质量最高的一篇）",
         "- 同一来源（按文章所属网站域名计）出现多篇时，逐篇比较、择优保留",
         "- 排除受众极窄的内容（如某个小工具的 UI 微调）",
-        "- reason 必须回答'读者读到它获得了什么/改变了什么判断'，而非'发生了什么'",
+        "- reason 必须回答‘读者读到它获得了什么/改变了什么判断’，而非‘发生了什么’",
+        "- 取舍说明：候选池中若有与入选条目同题材的高分落选稿，必须在对应入选条目的 reason 末尾用『取舍：』注明为何选此篇而非彼篇",
         "",
         "每篇需要提供：",
         "- chinese_title: 中文标题（翻译原文标题或用一句话概括主旨，15-30字）",
@@ -1069,7 +1071,13 @@ def _editorial_review_call(articles: list[dict], candidates: list[dict],
     for i, art in enumerate(articles, 1):
         src = _source_identity(art)
         reason = str(art.get("_curation_reason", ""))[:120]
-        selected_blocks.append(f"[{i}] {art.get('title', '')} | 来源: {src} | 理由: {reason}")
+        summary = str(art.get("_short_summary") or art.get("summary") or "")[:100]
+        url = art.get("url") or _url_from_frontmatter(art.get("filepath", ""))
+        pub = art.get("pub_date") or ""
+        # 完整性审计需要评审员亲眼看到四要素：标题/摘要/链接/来源（2026-09-11 round2 完整性 FAIL 教训）
+        selected_blocks.append(
+            f"[{i}] {art.get('title', '')} | 来源: {src} | 发布: {pub} | 摘要: {summary} | 链接: {url} | 理由: {reason}"
+        )
     unselected_blocks = []
     for i, art in enumerate(unselected, 1):
         score = art.get("overall_score") or art.get("quality_score") or 0
