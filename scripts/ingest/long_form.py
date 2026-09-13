@@ -13,8 +13,30 @@ import textwrap
 from typing import Tuple
 
 LONG_FORM_THRESHOLD = 50000  # characters — only for truly massive articles; Mimo can't reliably handle multi-request long-form for shorter ones
+_MAX_SEGMENTS = 8  # 2026-09-12/13 morning incident: 40+ segments ran 22min-3.5h and tripped the pipeline watchdog
 _FALLBACK_MAX_SEGMENT = 5000
 _FALLBACK_MIN_SEGMENT = 500
+
+
+def _cap_segments(segments: list[Tuple[int, str]], max_segments: int = _MAX_SEGMENTS) -> list[Tuple[int, str]]:
+    """Merge adjacent segments so one article cannot spawn unbounded LLM calls.
+
+    2026-09-12/13 morning incident: a 200K-char article segmented into 40+
+    pieces; the serial per-segment analysis ran 22min-3.5h, tripping the
+    pipeline watchdog and killing the morning digest.
+    """
+    n = len(segments)
+    if n <= max_segments:
+        return segments
+    base, extra = divmod(n, max_segments)
+    merged: list[Tuple[int, str]] = []
+    i = 0
+    for g in range(max_segments):
+        size = base + (1 if g < extra else 0)
+        chunk = segments[i:i + size]
+        merged.append((chunk[0][0], "\n\n".join(t for _, t in chunk)))
+        i += size
+    return merged
 
 
 def detect_long_form(content: str) -> bool:
@@ -135,7 +157,7 @@ def _chunk_by_char_count(content: str, max_chars: int = _FALLBACK_MAX_SEGMENT,
         else:
             merged.append(seg)
 
-    return [(i, text) for i, text in enumerate(merged)]
+    return _cap_segments([(i, text) for i, text in enumerate(merged)])
 
 
 def segment_by_outline(content: str, outline: list[dict]) -> list[Tuple[int, str]]:
@@ -198,7 +220,7 @@ def segment_by_outline(content: str, outline: list[dict]) -> list[Tuple[int, str
     if not segments or total_covered < len(content) * 0.5:
         return _chunk_by_char_count(content)
 
-    return segments
+    return _cap_segments(segments)
 
 
 def cross_segment_synthesis_prompt(analyses: list[dict]) -> str:

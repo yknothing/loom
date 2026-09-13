@@ -184,3 +184,44 @@ class TestCrossSegmentSynthesisPrompt:
         prompt = cross_segment_synthesis_prompt(analyses)
         assert "0" in prompt
         assert "2" in prompt
+
+
+# ─── segment cap (2026-09-12/13 morning incident) ───
+
+class TestSegmentCap:
+    """A 200K-char article segmented into 40+ pieces; the serial per-segment
+    analysis ran 22min-3.5h, tripping the pipeline watchdog and killing the
+    morning digest. One article must never spawn unbounded LLM calls."""
+
+    def test_cap_segments_merges_to_max(self):
+        from ingest.long_form import _cap_segments, _MAX_SEGMENTS
+        segs = [(i * 100, f"seg {i}\n\n" + "content " * 30) for i in range(40)]
+        capped = _cap_segments(segs)
+        assert len(capped) <= _MAX_SEGMENTS
+        # 合并只在段间插入分隔符，每段原文必须原样保留（无内容丢失）
+        merged_all = "".join(t for _, t in capped)
+        for _, t in segs:
+            assert t in merged_all
+
+    def test_cap_segments_noop_under_limit(self):
+        from ingest.long_form import _cap_segments
+        segs = [(i, f"seg {i}") for i in range(5)]
+        assert _cap_segments(segs) == segs
+
+    def test_chunk_by_char_count_caps_massive_content(self):
+        from ingest.long_form import _chunk_by_char_count, _MAX_SEGMENTS
+        big = ("Paragraph with enough text to exceed the minimum segment size comfortably. " * 10 + "\n\n") * 120
+        chunks = _chunk_by_char_count(big)
+        assert len(chunks) <= _MAX_SEGMENTS
+        total = sum(len(t) for _, t in chunks)
+        assert total >= 0.9 * len(big.strip())
+
+    def test_segment_by_outline_caps_many_sections(self):
+        from ingest.long_form import segment_by_outline, _MAX_SEGMENTS
+        body = "\n\n".join(f"# Section {i}\n\n" + f"Sentence about topic {i}. " * 60 for i in range(25))
+        outline = [{"title": f"Section {i}",
+                    "start_marker": f"# Section {i}",
+                    "end_marker": f"# Section {i + 1}"} for i in range(25)]
+        outline[-1].pop("end_marker")
+        segments = segment_by_outline(body, outline)
+        assert len(segments) <= _MAX_SEGMENTS
