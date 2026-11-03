@@ -100,7 +100,30 @@ def strip_html(html: str) -> str:
     return text.strip()
 
 
-def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: bool = False) -> dict:
+def _proxy_in_use() -> bool:
+    """True if any proxy is configured (env vars or macOS system proxy)."""
+    return bool(urllib.request.getproxies())
+
+
+def _direct_opener(ssl_ctx):
+    """Opener that bypasses ALL proxies (env vars + macOS system config).
+
+    2026-11-02 SSL storm: Clash wrote its 7897 into the macOS system proxy;
+    urllib.getproxies() picks that up even with env vars unset, and mihomo's
+    foreign-node routing died -> 116/117 feeds failed with SSL
+    UNEXPECTED_EOF_WHILE_READING. Explicit None proxies disable both sources.
+    Config-gated (network.allow_direct_fallback), logged and counted in stats
+    -- never a silent bypass (R2/R10: guard R1's empty-dict ProxyHandler
+    literal stays banned; None values are the documented per-scheme opt-out).
+    """
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": None, "https": None}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+    )
+
+
+def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: bool = False,
+               allow_direct_fallback: bool = False) -> dict:
     """Fetch and process a single feed."""
     name = feed_config["name"]
     url = feed_config["url"]
@@ -109,11 +132,12 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
     # 新源首接入只取近期内容：历史库存全量入库会爆摄入 LLM 预算（2026-09-09，78 新源启用）
     max_entry_age_days = int(feed_config.get("max_entry_age_days", 30))
 
-    stats = {"name": name, "new": 0, "existing": 0, "skipped_stale": 0, "skipped_undated": 0, "errors": []}
+    stats = {"name": name, "new": 0, "existing": 0, "skipped_stale": 0, "skipped_undated": 0, "errors": [], "direct_fallback": False}
 
     max_retries = 3
     retry_delay = 2  # seconds
     feed = None
+    last_error = None  # connection-class error from the proxy attempts
     timeout_secs = _timeout  # module-level, set from CLI
 
     headers = {
@@ -156,18 +180,37 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
                 print(f"  ⚠ Attempt {attempt}/{max_retries} failed for {name}: {e}. Retrying in {retry_delay}s...")
                 time.sleep(retry_delay)
             else:
-                stats["errors"].append(
-                    f"Failed after {max_retries} attempts: {e} "
-                    f"(unbounded feedparser fallback removed 2026-09-10: "
-                    f"no-timeout fetch can hang the whole pipeline)")
-                return stats
+                last_error = e
+                break  # fall through to the config-gated direct fallback below
         except Exception as e:
             stats["errors"].append(f"Unexpected error: {e}")
             return stats
 
+    # 2026-11-02 代理故障兜底：env/系统代理全断（116/117 SSL EOF）时按配置回退直连。
+    # 仅对连接类错误生效；HTTP 4xx/5xx 说明服务端已应答，直连无益。
     if feed is None:
-        stats["errors"].append("No feed data retrieved")
-        return stats
+        if (allow_direct_fallback and last_error is not None
+                and not isinstance(last_error, HTTPError) and _proxy_in_use()):
+            for ssl_ctx in ssl_contexts:
+                try:
+                    request = urllib.request.Request(url, headers=headers)
+                    response = _direct_opener(ssl_ctx).open(request, timeout=timeout_secs)
+                    feed = feedparser.parse(response.read())
+                    stats["direct_fallback"] = True
+                    print(f"  ↯ [{name}] proxy path failed -> direct fallback OK")
+                    break
+                except Exception as fb_err:
+                    last_error = fb_err
+                    continue
+        if feed is None:
+            if last_error is not None:
+                stats["errors"].append(
+                    f"Failed after {max_retries} attempts: {last_error} "
+                    f"(unbounded feedparser fallback removed 2026-09-10: "
+                    f"no-timeout fetch can hang the whole pipeline)")
+            else:
+                stats["errors"].append("No feed data retrieved")
+            return stats
 
     # Log bozo warnings but don't skip feeds that still have entries
     if feed.bozo:
@@ -295,6 +338,9 @@ def main():
     config = load_config(str(config_path))
     feeds = config.get("feeds", [])
 
+    # 2026-11-02: config-gated direct fallback when the proxy path is dead
+    allow_direct = bool(config.get("network", {}).get("allow_direct_fallback", False))
+
     if not feeds:
         print("No feeds found in config.", file=sys.stderr)
         sys.exit(1)
@@ -321,11 +367,13 @@ def main():
     total_new = 0
     total_existing = 0
     total_errors = 0
+    total_rescued = 0
     results = []
     print_lock = threading.Lock()
 
     def _run_one(feed_config):
-        return fetch_feed(feed_config, existing_hashes, raw_dir, dry_run=args.dry_run)
+        return fetch_feed(feed_config, existing_hashes, raw_dir, dry_run=args.dry_run,
+                          allow_direct_fallback=allow_direct)
 
     max_workers = max(1, min(args.workers, total_feeds))
     print(f"Fetching {total_feeds} feeds with {max_workers} workers...")
@@ -351,12 +399,15 @@ def main():
     for stats in results:
         total_new += stats["new"]
         total_existing += stats["existing"]
+        if stats.get("direct_fallback"):
+            total_rescued += 1
 
     print(f"\n{'='*40}")
     print(f"Feeds checked: {total_feeds}")
     print(f"New articles:  {total_new}")
     print(f"Already known: {total_existing}")
     print(f"Errors:        {total_errors}")
+    print(f"Direct rescue: {total_rescued}")
 
     if args.dry_run:
         print(f"\n(Dry run - no files written)")

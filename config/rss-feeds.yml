@@ -2,6 +2,10 @@
 # 2026-09-09: 启用候选池 78 源 + Bruce 收藏补充 4 源（高优先级）
 # Based on Karpathy's recommended HN Top 100 blogs
 
+network:
+  # 2026-11-02 SSL 风暴（116/117 失败）：代理路径死亡时回退直连（绕过 env+系统代理）
+  allow_direct_fallback: true
+
 feeds:
 feeds:
 - name: Simon Willison

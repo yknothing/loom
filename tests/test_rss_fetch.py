@@ -366,3 +366,77 @@ class TestConcurrentFetch:
                     stats_list.append(fut.result())
         assert sum(s["new"] for s in stats_list) == 6
         assert len(list(raw.glob("*.md"))) == 6
+
+
+class TestDirectFallback:
+    """2026-11-02 SSL storm: config-gated direct rescue when the proxy path dies.
+
+    Semantics: fallback ONLY for connection-class errors, ONLY when enabled,
+    ONLY when a proxy was actually in play; never for HTTP 4xx (server
+    answered - direct will not help).
+    """
+
+    def _ssl_eof(self):
+        import ssl
+        import urllib.error
+        return urllib.error.URLError(
+            OSError("[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred"))
+
+    def test_rescues_when_proxy_dead(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rss_fetch, "_proxy_in_use", lambda: True)
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        monkeypatch.setattr(rss_fetch.urllib.request, "urlopen",
+                            MagicMock(side_effect=self._ssl_eof()))
+        resp = MagicMock(); resp.read.return_value = b"<rss><channel/></rss>"
+        opener = MagicMock(); opener.open.return_value = resp
+        direct = MagicMock(return_value=opener)
+        monkeypatch.setattr(rss_fetch, "_direct_opener", direct)
+        stats = rss_fetch.fetch_feed(
+            {"name": "T", "url": "https://example.com/feed"}, set(),
+            tmp_path, dry_run=True, allow_direct_fallback=True)
+        assert stats["direct_fallback"] is True
+        assert stats["errors"] == []
+        assert direct.call_count == 1
+
+    def test_no_rescue_when_disabled(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rss_fetch, "_proxy_in_use", lambda: True)
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        monkeypatch.setattr(rss_fetch.urllib.request, "urlopen",
+                            MagicMock(side_effect=self._ssl_eof()))
+        direct = MagicMock()
+        monkeypatch.setattr(rss_fetch, "_direct_opener", direct)
+        stats = rss_fetch.fetch_feed(
+            {"name": "T", "url": "https://example.com/feed"}, set(),
+            tmp_path, dry_run=True, allow_direct_fallback=False)
+        assert stats["direct_fallback"] is False
+        assert direct.call_count == 0
+        assert any("Failed after" in e for e in stats["errors"])
+
+    def test_no_rescue_without_proxy(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rss_fetch, "_proxy_in_use", lambda: False)
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        monkeypatch.setattr(rss_fetch.urllib.request, "urlopen",
+                            MagicMock(side_effect=self._ssl_eof()))
+        direct = MagicMock()
+        monkeypatch.setattr(rss_fetch, "_direct_opener", direct)
+        stats = rss_fetch.fetch_feed(
+            {"name": "T", "url": "https://example.com/feed"}, set(),
+            tmp_path, dry_run=True, allow_direct_fallback=True)
+        assert stats["direct_fallback"] is False
+        assert direct.call_count == 0
+
+    def test_http_403_no_rescue(self, tmp_path, monkeypatch):
+        import urllib.error
+        monkeypatch.setattr(rss_fetch, "_proxy_in_use", lambda: True)
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        monkeypatch.setattr(
+            rss_fetch.urllib.request, "urlopen",
+            MagicMock(side_effect=urllib.error.HTTPError(
+                "https://example.com/feed", 403, "Forbidden", None, None)))
+        direct = MagicMock()
+        monkeypatch.setattr(rss_fetch, "_direct_opener", direct)
+        stats = rss_fetch.fetch_feed(
+            {"name": "T", "url": "https://example.com/feed"}, set(),
+            tmp_path, dry_run=True, allow_direct_fallback=True)
+        assert stats["direct_fallback"] is False
+        assert direct.call_count == 0

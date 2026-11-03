@@ -97,3 +97,12 @@ logging:
   retention_days: 30
   max_file_size_mb: 50
   rotation_count: 3
+
+network:
+  # [10-09 冻结规格 #1] 国内 LLM 端点并入 no_proxy：LLM 调用与代理健康解耦
+  # 2026-11-02 复盘：Clash 写 macOS 系统代理，urllib env 清空后仍会经 7897
+  no_proxy_hosts:
+    - open.bigmodel.cn
+    - api.deepseek.com
+    - token.sensenova.cn
+    - api.sensenova.cn

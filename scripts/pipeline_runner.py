@@ -32,6 +32,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import yaml
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -1049,10 +1050,55 @@ def _get_last_pipeline_state() -> dict:
 
 # ── Main ──────────────────────────────────────────────────────
 
+def _apply_no_proxy_hosts(hosts) -> list:
+    """[10-09 frozen spec #1] Merge domestic LLM endpoints into no_proxy.
+
+    LLM traffic must not depend on proxy health: these are CN-direct endpoints,
+    and proxy degradation must never starve ingest/curation again.
+    (2026-11-02: Clash writes its 7897 into the macOS system proxy; urllib's
+    getproxies() picks it up even with env vars unset. Explicit no_proxy keeps
+    LLM hosts on the direct path for every child process.)
+    Returns the hosts newly added (idempotent).
+    """
+    if not hosts:
+        return []
+    current = [h.strip() for h in
+               (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").split(",")
+               if h.strip()]
+    added = []
+    for host in hosts:
+        host = str(host).strip()
+        if host and host not in current:
+            current.append(host)
+            added.append(host)
+    if current:
+        value = ",".join(current)
+        os.environ["no_proxy"] = value
+        os.environ["NO_PROXY"] = value
+    return added
+
+
+def _load_network_config() -> dict:
+    """Load the network section from config/loom.yml (R1: values live in config)."""
+    path = LOOM_ROOT / "config" / "loom.yml"
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return cfg.get("network", {}) or {}
+    except Exception as exc:  # recoverable: never block the pipeline on config read
+        print(f"[network] WARN failed to read {path}: {exc}", flush=True)
+        return {}
+
+
 def run_pipeline(resume: bool = False, single_step: str = None,
                  skip_digest: bool = False):
     """Execute the full pipeline with resilience guarantees."""
     global _shutdown_requested
+
+    # [10-09 spec #1] LLM hosts bypass the proxy before any step spawns children
+    try:
+        _apply_no_proxy_hosts(_load_network_config().get("no_proxy_hosts", []))
+    except Exception as exc:
+        print(f"[network] WARN no_proxy merge failed: {exc}", flush=True)
 
     _ensure_pipeline_state_table()
     _reset_stale_pipeline_state()
