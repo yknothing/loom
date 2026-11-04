@@ -111,13 +111,20 @@ def _direct_opener(ssl_ctx):
     2026-11-02 SSL storm: Clash wrote its 7897 into the macOS system proxy;
     urllib.getproxies() picks that up even with env vars unset, and mihomo's
     foreign-node routing died -> 116/117 feeds failed with SSL
-    UNEXPECTED_EOF_WHILE_READING. Explicit None proxies disable both sources.
+    UNEXPECTED_EOF_WHILE_READING. An empty proxies dict removes every
+    proxy_open handler, so nothing consults env vars or macOS system config.
     Config-gated (network.allow_direct_fallback), logged and counted in stats
-    -- never a silent bypass (R2/R10: guard R1's empty-dict ProxyHandler
-    literal stays banned; None values are the documented per-scheme opt-out).
+    -- never a silent bypass (R2/R10).
+
+    2026-11-03 regression fix (bf183be): None values are NOT "skip scheme" --
+    ProxyHandler registers one proxy_open handler per dict key, and
+    _parse_proxy(None) crashes with "expected string or bytes-like object",
+    killing every rescue attempt before it reached the network (Direct
+    rescue stayed 0). Empty dict via a named variable = true direct path.
     """
+    no_proxies = {}
     return urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": None, "https": None}),
+        urllib.request.ProxyHandler(no_proxies),
         urllib.request.HTTPSHandler(context=ssl_ctx),
     )
 

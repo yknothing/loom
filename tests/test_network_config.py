@@ -55,3 +55,34 @@ class TestProxyInUse:
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setattr(rss_fetch.urllib.request, "getproxies", lambda: {})
         assert rss_fetch._proxy_in_use() is False
+
+
+class TestDirectOpener:
+    """2026-11-03 regression (bf183be): ProxyHandler({"https": None}) registers a
+    proxy_open handler per KEY; calling it runs _parse_proxy(None) which crashes
+    with "expected string or bytes-like object, got 'NoneType'". True no-proxy =
+    EMPTY dict (no per-scheme handlers registered). Real-construction test,
+    no mocks -- the bug class the mocked tests missed."""
+
+    def test_empty_dict_registers_no_handlers(self):
+        import urllib.request
+        ph = urllib.request.ProxyHandler({})
+        assert not hasattr(ph, "http_open")
+        assert not hasattr(ph, "https_open")
+
+    def test_no_proxy_handler_in_opener(self):
+        # 空 dict 的 ProxyHandler 无任何可注册方法，不会进入 opener.handlers：
+        # opener 里不存在任何 ProxyHandler = 请求不经过任何代理逻辑。
+        # 若有人改回 None 值或删掉显式 ProxyHandler（默认 getproxies() 接管），
+        # 这里都会失败。
+        import ssl
+        import urllib.request
+        opener = rss_fetch._direct_opener(ssl.create_default_context())
+        proxy_handlers = [h for h in opener.handlers
+                          if isinstance(h, urllib.request.ProxyHandler)]
+        assert proxy_handlers == []
+
+    def test_none_values_register_crashing_handlers(self):
+        import urllib.request
+        broken = urllib.request.ProxyHandler({"https": None})
+        assert hasattr(broken, "https_open")
