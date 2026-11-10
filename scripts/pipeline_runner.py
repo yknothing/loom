@@ -568,7 +568,7 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
     try:
         result = subprocess.run(
             [sys.executable, "-c", digest_script],
-            capture_output=True, text=True, timeout=300,
+            capture_output=True, text=True, timeout=900,
             cwd=str(LOOM_ROOT),
         )
         digest_text = result.stdout
