@@ -5,6 +5,7 @@ config-gated direct-fallback rescue for RSS fetch when the proxy path dies.
 """
 import os
 from importlib import import_module
+from unittest.mock import MagicMock
 
 import pytest
 
