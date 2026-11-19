@@ -179,7 +179,8 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
             except Exception:
                 continue
 
-    for attempt in range(1, max_retries + 1):
+    # Skip the proxy retry loop entirely when direct-first already succeeded.
+    for attempt in range(1, (max_retries + 1) if feed is None else 1):
         ssl_ctx = ssl_contexts[min(attempt - 1, len(ssl_contexts) - 1)]
         try:
             request = urllib.request.Request(url, headers=headers)
