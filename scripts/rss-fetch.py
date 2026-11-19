@@ -130,7 +130,7 @@ def _direct_opener(ssl_ctx):
 
 
 def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: bool = False,
-               allow_direct_fallback: bool = False) -> dict:
+               allow_direct_fallback: bool = False, fetch_order: str = "proxy_first") -> dict:
     """Fetch and process a single feed."""
     name = feed_config["name"]
     url = feed_config["url"]
@@ -139,7 +139,7 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
     # 新源首接入只取近期内容：历史库存全量入库会爆摄入 LLM 预算（2026-09-09，78 新源启用）
     max_entry_age_days = int(feed_config.get("max_entry_age_days", 30))
 
-    stats = {"name": name, "new": 0, "existing": 0, "skipped_stale": 0, "skipped_undated": 0, "errors": [], "direct_fallback": False}
+    stats = {"name": name, "new": 0, "existing": 0, "skipped_stale": 0, "skipped_undated": 0, "errors": [], "direct_fallback": False, "direct_first": False}
 
     max_retries = 3
     retry_delay = 2  # seconds
@@ -162,6 +162,22 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
         ssl_contexts.append(ctx_unverified)
     except Exception:
         pass
+
+    # Direct-first mode (network.fetch_order): try the direct opener BEFORE the
+    # proxy retry loop. Since 10-31 the proxy's foreign routing has been dead
+    # for most Western feeds (SSL EOF x3 attempts per feed per run); direct
+    # works for essentially all of them from this network, so paying 3 proxy
+    # attempts + retry sleeps per feed before touching direct is pure waste.
+    if fetch_order == "direct_first":
+        for ssl_ctx in ssl_contexts:
+            try:
+                request = urllib.request.Request(url, headers=headers)
+                response = _direct_opener(ssl_ctx).open(request, timeout=timeout_secs)
+                feed = feedparser.parse(response.read())
+                stats["direct_first"] = True
+                break
+            except Exception:
+                continue
 
     for attempt in range(1, max_retries + 1):
         ssl_ctx = ssl_contexts[min(attempt - 1, len(ssl_contexts) - 1)]
@@ -347,6 +363,8 @@ def main():
 
     # 2026-11-02: config-gated direct fallback when the proxy path is dead
     allow_direct = bool(config.get("network", {}).get("allow_direct_fallback", False))
+    # 2026-11-19: direct-first fetch order (proxy foreign routing unreliable)
+    fetch_order = str(config.get("network", {}).get("fetch_order", "proxy_first"))
 
     if not feeds:
         print("No feeds found in config.", file=sys.stderr)
@@ -380,7 +398,7 @@ def main():
 
     def _run_one(feed_config):
         return fetch_feed(feed_config, existing_hashes, raw_dir, dry_run=args.dry_run,
-                          allow_direct_fallback=allow_direct)
+                          allow_direct_fallback=allow_direct, fetch_order=fetch_order)
 
     max_workers = max(1, min(args.workers, total_feeds))
     print(f"Fetching {total_feeds} feeds with {max_workers} workers...")

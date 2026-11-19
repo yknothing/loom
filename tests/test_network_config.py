@@ -86,3 +86,46 @@ class TestDirectOpener:
         import urllib.request
         broken = urllib.request.ProxyHandler({"https": None})
         assert hasattr(broken, "https_open")
+
+
+class TestFetchOrderDirectFirst:
+    """2026-11-19: direct-first fetch order. The proxy foreign routing has been
+    unreliable since 10-31 (54+ feeds SSL EOF per night, every night); direct
+    works for essentially all feeds from this network. direct_first tries the
+    direct opener first; the proxy retry loop stays as fallback."""
+
+    def _feed(self):
+        return {"name": "T", "url": "https://example.com/feed"}
+
+    def test_direct_first_success_skips_proxy(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        urlopen = MagicMock()
+        monkeypatch.setattr(rss_fetch.urllib.request, "urlopen", urlopen)
+        resp = MagicMock(); resp.read.return_value = b"<rss><channel/></rss>"
+        opener = MagicMock(); opener.open.return_value = resp
+        direct = MagicMock(return_value=opener)
+        monkeypatch.setattr(rss_fetch, "_direct_opener", direct)
+        stats = rss_fetch.fetch_feed(
+            self._feed(), set(), tmp_path, dry_run=True,
+            allow_direct_fallback=True, fetch_order="direct_first")
+        assert stats["direct_first"] is True
+        assert urlopen.call_count == 0  # proxy path never touched
+        assert direct.call_count == 1
+
+    def test_direct_first_failure_falls_back_to_proxy_then_rescue(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        monkeypatch.setattr(rss_fetch, "_proxy_in_use", lambda: True)
+        urlopen = MagicMock(side_effect=OSError("[SSL: EOF] proxy dead"))
+        monkeypatch.setattr(rss_fetch.urllib.request, "urlopen", urlopen)
+        good_resp = MagicMock(); good_resp.read.return_value = b"<rss><channel/></rss>"
+        bad = MagicMock(); bad.open.side_effect = OSError("[SSL: EOF] dead")
+        good = MagicMock(); good.open.return_value = good_resp
+        direct = MagicMock(side_effect=[bad, bad, good])
+        monkeypatch.setattr(rss_fetch, "_direct_opener", direct)
+        stats = rss_fetch.fetch_feed(
+            self._feed(), set(), tmp_path, dry_run=True,
+            allow_direct_fallback=True, fetch_order="direct_first")
+        assert stats["direct_first"] is False
+        assert stats["direct_fallback"] is True
+        assert stats["errors"] == []
+        assert urlopen.call_count == 3  # 3 proxy attempts attempted after direct-first failed

@@ -5,6 +5,9 @@
 network:
   # 2026-11-02 SSL 风暴（116/117 失败）：代理路径死亡时回退直连（绕过 env+系统代理）
   allow_direct_fallback: true
+  # 2026-11-19：代理境外路由持续不可靠（每晚 54+ 源 SSL EOF，直连实测全部可达），
+  # 抓取顺序翻转为直连优先、代理兜底
+  fetch_order: direct_first
 
 feeds:
 feeds:
