@@ -55,6 +55,35 @@ DIGEST_STATE_PATH = data_dir() / "digest-state.json"
 # for the next run.
 MIN_ARTICLES_FOR_STATE_SAVE = 3
 
+
+def curation_timeout() -> int:
+    """LLM curation socket timeout in seconds (curation.timeout_seconds, R1).
+
+    Default 600: reasoning_effort=max over a 50-article prompt exceeds the old
+    hardcoded 120s on every provider (2026-11-30 incident).
+    """
+    return int(get_config("curation.timeout_seconds", 600))
+
+
+def should_save_digest_state(articles: list, degraded: bool) -> bool:
+    """Only a NON-degraded digest with >= MIN_ARTICLES_FOR_STATE_SAVE articles may
+    advance the incremental marker. A degraded (LLM-fallback / review-failed)
+    digest must leave the articles in the window so a later healthy run curates
+    them properly."""
+    return (not degraded) and bool(articles) and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE
+
+
+def maybe_save_digest_state(articles: list, degraded: bool) -> bool:
+    """Advance the marker iff allowed; always print WHY when it is not advanced."""
+    if should_save_digest_state(articles, degraded):
+        save_digest_state(TZ.fmt_utc())
+        return True
+    if degraded and articles:
+        print("⚠️ 降级模式（LLM 精选失败/评审未过）— 不推进增量标记，下次重试", file=sys.stderr)
+    elif articles:
+        print(f"⚠️ 只有 {len(articles)} 篇文章，不推进增量标记（阈值 {MIN_ARTICLES_FOR_STATE_SAVE}）", file=sys.stderr)
+    return False
+
 # Categories that tend to be news-heavy, not insight-rich → pull them down
 NEWSY_CATEGORIES = {"opinion", "other"}
 # Categories that tend to carry lasting insight → push them up
@@ -787,7 +816,7 @@ def llm_curate(
     candidates: list[dict],
     top_n: int = 10,
     provider: str = None,
-    timeout: int = 120,
+    timeout: int = None,
     revision_notes: str = "",
 ) -> list[dict]:
     """Use LLM to curate the final reading list from coarse-filtered candidates.
@@ -795,6 +824,8 @@ def llm_curate(
     2026-09-09 (Bruce): provider 未显式指定时走 Max 梯队（providers.max 顺位，
     逐个尝试）；全部失败才抛出 CuratorError。
     """
+    if timeout is None:
+        timeout = curation_timeout()
     tier = _resolve_tier(provider)
     last_err = None
     for entry in tier:
@@ -1325,10 +1356,7 @@ def main():
                                      degraded=degraded,
                                      degrade_reason=degrade_reason))
 
-            if articles and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE:
-                save_digest_state(TZ.fmt_utc())
-            elif articles:
-                print(f"⚠️ 只有 {len(articles)} 篇文章，不推进增量标记（阈值 {MIN_ARTICLES_FOR_STATE_SAVE}）", file=sys.stderr)
+            maybe_save_digest_state(articles, degraded)
         else:
             candidates = get_curated_articles_since(
                 since_ts, min_quality=args.min_quality, top_n=50
@@ -1363,10 +1391,7 @@ def main():
                                        degrade_reason=degrade_reason)
                     )
 
-            if articles and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE:
-                save_digest_state(TZ.fmt_utc())
-            elif articles:
-                print(f"⚠️ 只有 {len(articles)} 篇文章，不推进增量标记（阈值 {MIN_ARTICLES_FOR_STATE_SAVE}）", file=sys.stderr)
+            maybe_save_digest_state(articles, degraded)
     else:
         candidates = get_curated_articles(
             days=args.days, min_quality=args.min_quality, top_n=50

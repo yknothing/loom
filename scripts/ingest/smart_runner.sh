@@ -16,6 +16,9 @@ export TZ=Asia/Singapore   # display timezone; DB state uses UTC via timezone.py
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOOM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+# Config helper: LOOM_PYTHON (pipeline.python_bin) + loom_py + loom_cfg (R1)
+. "$LOOM_ROOT/scripts/lib_config.sh"
 cd "$LOOM_ROOT"
 
 # ── Concurrency guard (PID lock) ─────────────────────────────
@@ -30,54 +33,29 @@ if [ -f "$LOCK_FILE" ]; then
     rm -f "$LOCK_FILE"
 fi
 echo $$ > "$LOCK_FILE"
+CHILD=""
+# Forward SIGTERM/SIGINT to the python child so it never outlives this runner (RC3).
+# The EXIT trap still removes the lock file.
 trap 'rm -f "$LOCK_FILE"' EXIT
+trap '[ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null; wait "$CHILD" 2>/dev/null; exit 143' TERM
 
 # ── Config from loom.yml ─────────────────────────────────────
-DB=$(python3 -c "
-import yaml, sys
-p = '$LOOM_ROOT/config/loom.yml'
-if __import__('pathlib').Path(p).exists():
-    d = yaml.safe_load(open(p))
-    print(d.get('db_path', '$LOOM_ROOT/data/task-queue.db'))
-else:
-    print('$LOOM_ROOT/data/task-queue.db')
-")
+DB="$(loom_cfg db_path "$LOOM_ROOT/data/task-queue.db")"
 LOG="/tmp/ingest-smart.log"
 MAX_BATCH=200
 DELAY=5
 MAX_RETRIES=5
 
 # Resolve log_dir from config for PID/heartbeat files (ADR-003)
-LOG_DIR=$(python3 -c "
-import yaml
-p = '$LOOM_ROOT/config/loom.yml'
-if __import__('pathlib').Path(p).exists():
-    d = yaml.safe_load(open(p))
-    print(d.get('log_dir', '/Users/th/GitHub/TechLoom/logs'))
-else:
-    print('/Users/th/GitHub/TechLoom/logs')
-")
+LOG_DIR="$(loom_cfg log_dir "$LOOM_ROOT/logs")"
 PID_FILE="$LOG_DIR/ingest.pid"
 HEARTBEAT_FILE="$LOG_DIR/ingest-heartbeat.txt"
 
-DEFAULT_PROV=$(python3 -c "
-import yaml
-p = '$LOOM_ROOT/config/loom.yml'
-d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
-print(d.get('providers', {}).get('default', 'mimo'))
-" 2>/dev/null || echo "mimo")
+DEFAULT_PROV="$(loom_cfg providers.default mimo)"
 
 # Read per-provider RPM from config (critical for avoiding rate limits)
 get_provider_rpm() {
-    local prov="$1"
-    python3 -c "
-import yaml
-p = '$LOOM_ROOT/config/loom.yml'
-d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
-provs = d.get('providers', {})
-prov_cfg = provs.get('$prov', {})
-print(prov_cfg.get('rpm', 10))
-" 2>/dev/null || echo "10"
+    loom_cfg "providers.$1.rpm" 10
 }
 
 # ── Circuit breaker parameters ───────────────────────────────
@@ -90,11 +68,11 @@ MAX_COOLDOWNS=3       # max consecutive cooldowns before giving up
 echo "🧠 Smart Ingest Runner started at $(date)" | tee -a "$LOG"
 
 check_pending() {
-    python3 -c "
+    loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=\"pending\"')
+cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status="pending"')
 print(cur.fetchone()[0])
 conn.close()
 "
@@ -102,7 +80,7 @@ conn.close()
 
 probe_provider() {
     local prov="${1:-mimo}"
-    python3 -c "
+    loom_py -c "
 import sys, os
 sys.path.insert(0, os.path.join('$LOOM_ROOT', 'scripts'))
 from ingest.providers import get_provider, resolve_api_key
@@ -161,7 +139,8 @@ run_batch() {
     prov_rpm=$(get_provider_rpm "$prov")
     echo "  📐 Rate limit: ${prov_rpm} RPM (from config)" | tee -a "$LOG" >&2
 
-    python3 -u -m scripts.ingest.parallel_runner \
+    # Run in background so $CHILD is available to the TERM trap (RC3).
+    loom_py -u -m scripts.ingest.parallel_runner \
         --provider "$prov" \
         --rpm "$prov_rpm" \
         --delay "$DELAY" \
@@ -169,7 +148,12 @@ run_batch() {
         --max "$batch" \
         --pid-file "$PID_FILE" \
         --heartbeat-file "$HEARTBEAT_FILE" \
-        2>&1 | tee -a "$LOG" > "$tmp_out" || true
+        > "$tmp_out" 2>&1 &
+    CHILD=$!
+    wait "$CHILD" || true
+    CHILD=""
+    # Mirror batch output to the smart-runner log (portable: no GNU tail --pid)
+    cat "$tmp_out" >> "$LOG"
     output=$(cat "$tmp_out")
     rm -f "$tmp_out"
 
@@ -213,8 +197,8 @@ while true; do
 
     # Post-batch circuit breaker: evaluate actual failure rate
     if [ "$local_total" -gt 0 ] && [ "$failed_count" -ge "$MIN_FAILURES" ]; then
-        fail_rate=$(python3 -c "print(f'{$failed_count / $local_total:.2f}')")
-        over_threshold=$(python3 -c "print(1 if $failed_count / $local_total > $FAIL_THRESHOLD else 0)")
+        fail_rate=$(loom_py -c "print(f'{$failed_count / $local_total:.2f}')")
+        over_threshold=$(loom_py -c "print(1 if $failed_count / $local_total > $FAIL_THRESHOLD else 0)")
 
         if [ "$over_threshold" -eq 1 ]; then
             echo "  🔴 Failure rate ${fail_rate} (>${FAIL_THRESHOLD}, ${failed_count}/${local_total}) — circuit breaker evaluating" | tee -a "$LOG"
@@ -222,12 +206,7 @@ while true; do
             if [ "$provider" = "$DEFAULT_PROV" ] && [ "$provider_switched" = false ]; then
                 echo "  → Switching to fallback provider for next batch" | tee -a "$LOG"
                 # Read fallback from config (supports config-driven fallback chain)
-                FALLBACK_PROV=$(python3 -c "
-import yaml
-p = '$LOOM_ROOT/config/loom.yml'
-d = yaml.safe_load(open(p)) if __import__('pathlib').Path(p).exists() else {}
-print(d.get('providers', {}).get('fallback', 'deepseek'))
-" 2>/dev/null || echo "deepseek")
+                FALLBACK_PROV="$(loom_cfg providers.fallback deepseek)"
                 provider="$FALLBACK_PROV"
                 provider_switched=true
             else

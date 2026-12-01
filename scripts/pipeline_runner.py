@@ -27,6 +27,8 @@ Use --status to poll and --kill to control.
 import argparse
 import json
 import os
+import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -66,6 +68,116 @@ PIPELINE_LOG = LOG_DIR / f"pipeline-{RUN_ID}.log"
 # for the next run.
 MIN_ARTICLES_FOR_STATE_SAVE = 3
 
+SMART_RUNNER_LOCK = Path("/tmp/loom-smart-runner.lock")
+
+
+def _load_yaml_config() -> dict:
+    """Load config/loom.yml (cached). Single source of truth for tunables (R1)."""
+    global _YAML_CFG
+    if _YAML_CFG is None:
+        try:
+            _YAML_CFG = yaml.safe_load((LOOM_ROOT / "config" / "loom.yml").read_text()) or {}
+        except (OSError, yaml.YAMLError):
+            _YAML_CFG = {}
+    return _YAML_CFG
+
+
+_YAML_CFG: Optional[dict] = None
+
+
+def cfg_get(key: str, default=None):
+    """Dot-separated config getter with a default. Never raises."""
+    d = _load_yaml_config()
+    for part in key.split("."):
+        d = d.get(part) if isinstance(d, dict) else None
+    return default if d is None else d
+
+
+# Grace period between SIGTERM and SIGKILL for the child process group (seconds)
+_CHILD_TERM_GRACE_S = 5.0
+# Active child processes (each leads its own session/process group)
+_active_children: list = []
+
+
+def _python_cmd() -> list:
+    """Interpreter command for subprocesses (pipeline.python_bin), word-split."""
+    return shlex.split(str(cfg_get("pipeline.python_bin", "python3")))
+
+
+def _spawn(cmd: list, cwd=None, stdout=None, stderr=None):
+    """Start a child in its own session so the whole tree can be killed as a group."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdout=stdout, stderr=stderr, text=True,
+        start_new_session=True,
+    )
+    _active_children.append(proc)
+    return proc
+
+
+def _kill_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _terminate_children(grace=_CHILD_TERM_GRACE_S):
+    """SIGTERM every child process group, escalate to SIGKILL after grace seconds.
+
+    Returns True if any live child was signalled.
+    """
+    victims = [p for p in _active_children if p.poll() is None]
+    if not victims:
+        return False
+    for p in victims:
+        _kill_group(p, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    for p in victims:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            p.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pass
+    for p in victims:
+        if p.poll() is None:
+            _kill_group(p, signal.SIGKILL)
+    for p in victims:
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+    # Keep only processes that are still alive
+    _active_children[:] = [p for p in _active_children if p.poll() is None]
+    return True
+
+
+def _run_child(cmd, timeout, cwd=None):
+    """subprocess.run replacement that kills the entire process group on timeout.
+
+    Returns a CompletedProcess with .returncode/.stdout/.stderr.
+    Raises subprocess.TimeoutExpired after the group has been killed.
+    """
+    proc = _spawn(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=_CHILD_TERM_GRACE_S)
+        except subprocess.TimeoutExpired:
+            pass
+        if proc.poll() is None:
+            _kill_group(proc, signal.SIGKILL)
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
+    finally:
+        _active_children[:] = [p for p in _active_children if p.poll() is None]
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def _advance_digest_state(reason: str = "") -> None:
     """Advance digest state marker even when digest is skipped/failed.
 
@@ -98,11 +210,20 @@ def _handle_signal(signum, frame):
     name = signal.Signals(signum).name
     _log(f"⚠️  Received {name} — graceful shutdown in progress...")
     _shutdown_requested = True
+    # RC3 fix: kill the whole child process group NOW. The main thread may be
+    # blocked in communicate() inside _run_child; children must not outlive us.
+    killed = False
+    try:
+        killed = _terminate_children(grace=1.0)
+        if killed:
+            _log("  🔔 Terminated child process group(s)")
+    except Exception as e:  # noqa: BLE001 - never let the handler crash
+        _log(f"  ⚠️  Child termination failed: {e}")
     try:
         from ingest.pipeline_logger import log_event
         log_event("pipeline_shutdown", level="CRITICAL",
-                  reason=name, run_id=RUN_ID)
-    except ImportError:
+                  reason=name, run_id=RUN_ID, children_killed=int(killed))
+    except Exception:
         pass
 
 
@@ -274,10 +395,10 @@ def step_fetch_rss() -> bool:
 
     before = len(list(RAW_DIR.glob("*.md"))) if RAW_DIR.exists() else 0
 
-    result = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "rss-fetch.py"),
-         "--timeout", "20", "--raw-dir", str(RAW_DIR)],
-        capture_output=True, text=True, timeout=600,
+    result = _run_child(
+        _python_cmd() + [str(SCRIPTS_DIR / "rss-fetch.py"),
+                         "--timeout", "20", "--raw-dir", str(RAW_DIR)],
+        timeout=600,
     )
 
     for line in result.stdout.splitlines():
@@ -290,9 +411,9 @@ def step_fetch_rss() -> bool:
     web_cfg = SCRIPTS_DIR.parent / "config" / "web-feeds.yml"
     if web_cfg.exists():
         try:
-            result = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "web-fetch.py")],
-                capture_output=True, text=True, timeout=600,
+            result = _run_child(
+                _python_cmd() + [str(SCRIPTS_DIR / "web-fetch.py")],
+                timeout=600,
             )
             for line in result.stdout.splitlines()[:10]:
                 _log(f"  {line}")
@@ -305,8 +426,9 @@ def step_fetch_rss() -> bool:
     new_count = after - before
 
     if result.returncode != 0:
-        _log(f"⚠️  RSS fetch had errors (rc={result.returncode}), continuing...")
-        _checkpoint("fetch", "completed", error=f"rc={result.returncode}",
+        _log_error("fetch", "rss_fetch_failed", rc=result.returncode)
+        _log("  ⛔ RSS fetch failed — pipeline stops here (no enqueue/ingest/digest)")
+        _checkpoint("fetch", "failed", error=f"rc={result.returncode}",
                      metadata={"before": before, "after": after, "new": new_count})
         return False
 
@@ -390,10 +512,9 @@ def step_ingest(pending: int) -> dict:
     error_msg = None
     external_runner = False
     try:
-        result = subprocess.run(
+        result = _run_child(
             ["bash", str(smart_runner)],
             cwd=str(LOOM_ROOT),
-            capture_output=True, text=True, errors="replace",
             timeout=3600,  # 1 hour max
         )
         for line in result.stdout.splitlines():
@@ -513,7 +634,7 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         f"sys.path.insert(0, '{SCRIPTS_DIR}')\n"
         "from curator import load_digest_state, save_digest_state\n"
         "from curator import get_curated_articles_since, get_curated_articles\n"
-        "from curator import llm_curate, CuratorError, _format_digest\n"
+        "from curator import llm_curate, CuratorError, _format_digest, curation_timeout\n"
         f"MIN_ARTICLES_FOR_STATE_SAVE = {MIN_ARTICLES_FOR_STATE_SAVE}\n"
         "from timezone import TZ\n"
         "from datetime import datetime\n"
@@ -540,10 +661,10 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         "    import sys as _sys; _sys.exit(0)\n"
         "\n"
         "curation_degraded = degraded\n"
-        "curation_reason = degrade_reason\n"
+        "state_saved = False\n"        "curation_reason = degrade_reason\n"
         "if articles:\n"
         "    try:\n"
-        "        articles = llm_curate(articles, top_n=10)\n"
+        "        articles = llm_curate(articles, top_n=10, timeout=curation_timeout())\n"
         "    except CuratorError as e:\n"
         "        curation_degraded = True\n"
         "        curation_reason = str(e)\n"
@@ -553,7 +674,12 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         "digest = _format_digest(articles, subtitle=subtitle,\n"
         "                       degraded=curation_degraded,\n"
         "                       degrade_reason=curation_reason)\n"
-        "if articles and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE:\n"
+        "# degraded digests never advance the marker (2026-11-30): articles stay in\n"
+        "# the window so the next healthy run can curate them.\n"
+        "if curation_degraded and articles:\n"
+        "    import sys as _sys2\n"
+        "    print(f'[WARN:digest] degraded=1 state_marker_not_advanced reason={curation_reason[:80]!r}', file=_sys2.stderr)\n"
+        "elif articles and len(articles) >= MIN_ARTICLES_FOR_STATE_SAVE:\n"
         "    save_digest_state(TZ.fmt_utc())\n"
         "    state_saved = True\n"
         "elif articles:\n"
@@ -562,13 +688,15 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         "    state_saved = False\n"
         "else:\n"
         "    state_saved = False\n"
+        "import sys as _sys3\n"
+        "print(f'state_saved={int(state_saved)}', file=_sys3.stderr)\n"
         "print(digest)\n"
     )
 
     try:
-        result = subprocess.run(
-            [sys.executable, "-c", digest_script],
-            capture_output=True, text=True, timeout=900,
+        result = _run_child(
+            _python_cmd() + ["-c", digest_script],
+            timeout=900,
             cwd=str(LOOM_ROOT),
         )
         digest_text = result.stdout
@@ -583,7 +711,15 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
             _checkpoint("digest", "failed", error=f"rc={result.returncode}")
             return False
 
-        # Write digest to file
+        # RC2 fix: a tiny digest is a FAILURE - never write it, never count it as success.
+        min_chars = int(cfg_get("pipeline.digest.min_chars", 500))
+        if len(digest_text.strip()) < min_chars:
+            _log_error("digest", "tiny_digest", size=len(digest_text), threshold=min_chars)
+            _log("  ⛔ Digest too small — NOT written (state marker not advanced)")
+            _checkpoint("digest", "failed", error=f"tiny_digest size={len(digest_text)}",
+                        metadata={"size": len(digest_text), "degraded": degraded,
+                                  "state_saved": False})
+            return False
         today_digest.write_text(digest_text)
         _log(f"  📄 Digest saved to {today_digest}")
 
@@ -595,14 +731,9 @@ def step_digest(ingest_ok: bool, ingest_stats: dict) -> bool:
         if len(lines) > 3:
             _log(f"  ... ({len(lines) - 3} more lines)")
 
-        # BUG 5: Warn if digest is suspiciously tiny
-        if len(digest_text) < 500:
-            _log_warn("digest", "tiny_digest", size=len(digest_text))
-
-        # Determine whether state marker was advanced by checking stderr
-        state_saved = ('state_saved' in digest_script and
-                       'not advance' not in (result.stderr or '').lower() and
-                       '不推进' not in (result.stderr or ''))
+        # state_saved comes from an explicit marker line printed by the child script,
+        # not from guessing via stderr keywords.
+        state_saved = bool(re.search(r"^state_saved=1$", result.stderr or "", re.M))
 
         _checkpoint("digest", "completed",
                      metadata={"size": len(digest_text), "lines": len(lines),
@@ -631,17 +762,42 @@ def _count_status(status: str) -> int:
     return row[0] if row else 0
 
 
+def _smart_runner_alive() -> bool:
+    """True if a Smart Runner / parallel_runner is alive (lock PID + kill -0)."""
+    pid = None
+    try:
+        pid = int(SMART_RUNNER_LOCK.read_text().strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid is not None and _pid_alive(pid):
+        return True
+    try:
+        r = subprocess.run(["pgrep", "-f", r"scripts[.]ingest[.]parallel_runner"],
+                           capture_output=True, text=True, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def _reset_stuck_tasks():
-    """Reset orphaned running tasks back to pending."""
+    """Reset orphaned running tasks back to pending - ONLY when no runner is alive.
+
+    Resetting while a Smart Runner is still working would cause duplicate claims
+    (two workers on the same task). Refuse loudly instead (R5: no silent failure).
+    """
+    if _smart_runner_alive():
+        _log("  ⏭️  Reset skipped: a Smart Runner is still alive - not touching running tasks")
+        return 0
     conn = sqlite3.connect(str(DB_PATH))
     cur = conn.execute(
         "UPDATE ingest_tasks SET status='pending', started_at=NULL "
         "WHERE status='running'"
     )
-    if cur.rowcount > 0:
-        _log(f"  🔄 Reset {cur.rowcount} orphaned running task(s) → pending")
     conn.commit()
     conn.close()
+    if cur.rowcount > 0:
+        _log(f"  🔄 Reset {cur.rowcount} orphaned running task(s) → pending")
+    return cur.rowcount
 
 
 def _write_pid():
@@ -1160,6 +1316,11 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                 _log("⚠️  Shutdown before fetch")
                 return 2
             results["fetch"] = step_fetch_rss()
+            if not results["fetch"]:
+                _log_error("fetch", "pipeline_aborted_downstream_skipped")
+                _log("  ⛔ Pipeline aborted: fetch failed - enqueue/ingest/sync/digest skipped")
+                _ple("pipeline_aborted", level="ERROR", reason="fetch_failed", run_id=RUN_ID)
+                return 1
         else:
             _log("  ⏭️  Skipping fetch (resume/single-step)")
 

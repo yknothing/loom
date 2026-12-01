@@ -13,9 +13,12 @@ set -euo pipefail
 export TZ=Asia/Singapore   # display timezone; DB state uses UTC via timezone.py
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-LOG_DIR="/Users/th/GitHub/TechLoom/logs"
-DB="/Users/th/GitHub/TechLoom/data/task-queue.db"
-PROXY="http://127.0.0.1:7897"
+# Config helper: LOOM_PYTHON + loom_py + loom_cfg + loom_runner_alive (R1)
+. "$SCRIPT_DIR/lib_config.sh"
+
+LOG_DIR="$(loom_cfg logging.log_dir)"
+DB="$(loom_cfg db_path)"
+PROXY="${LOOM_INGEST_PROXY:-}"
 PID_FILE="$LOG_DIR/ingest.pid"
 HEARTBEAT_FILE="$LOG_DIR/ingest-heartbeat.txt"
 STATE_FILE="$LOG_DIR/watchdog-state.json"
@@ -23,8 +26,11 @@ MAX_RESTARTS=3
 RESTART_WINDOW_SEC=3600  # 1 hour window for restart counting
 HEARTBEAT_STALE_SEC=120  # 2 minutes without heartbeat = dead
 
-# ── Recover stuck running tasks (always run this) ──
-python3 -c "
+# ── Recover stuck running tasks — ONLY if no runner is alive (RC3 fix) ──
+if loom_runner_alive; then
+    echo "SKIP-RESET: a Smart Runner / parallel_runner is still alive — not touching running tasks"
+else
+    loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
@@ -34,9 +40,10 @@ if cur.rowcount > 0:
 conn.commit()
 conn.close()
 "
+fi
 
 # ── Check if there's anything left to process ──
-PENDING=$(python3 -c "
+PENDING=$(loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
@@ -55,13 +62,13 @@ fi
 NOW=$(date +%s)
 RESTART_COUNT=0
 if [ -f "$STATE_FILE" ]; then
-    LAST_RESTART=$(python3 -c "
+    LAST_RESTART=$(loom_py -c "
 import json
 with open('$STATE_FILE') as f:
     d = json.load(f)
 print(d.get('last_restart_ts', 0))
 " 2>/dev/null || echo "0")
-    RESTART_COUNT=$(python3 -c "
+    RESTART_COUNT=$(loom_py -c "
 import json
 with open('$STATE_FILE') as f:
     d = json.load(f)
@@ -79,7 +86,7 @@ ALIVE=false
 
 # Primary check: heartbeat freshness
 if [ -f "$HEARTBEAT_FILE" ]; then
-    HB_AGE=$(python3 -c "
+    HB_AGE=$(loom_py -c "
 import time
 try:
     with open('$HEARTBEAT_FILE') as f:
@@ -124,7 +131,7 @@ echo "RESTART: ingest process dead, $PENDING pending tasks (restart $((RESTART_C
 # ── Restart ingest ──
 TIMESTAMP=$(date '+%Y%m%d-%H%M%S')
 cd /Users/th/GitHub/loom
-nohup env https_proxy=$PROXY python3 -u -m scripts.ingest.parallel_runner \
+nohup env https_proxy=$PROXY $LOOM_PYTHON -u -m scripts.ingest.parallel_runner \
     --provider mimo --workers 1 --delay 5 --max-retries 5 \
     --pid-file "$PID_FILE" \
     --heartbeat-file "$HEARTBEAT_FILE" \
@@ -134,7 +141,7 @@ echo "$NEW_PID" > "$PID_FILE"
 echo "RESTARTED: PID $NEW_PID"
 
 # Update restart state
-python3 -c "
+loom_py -c "
 import json, time
 with open('$STATE_FILE', 'w') as f:
     json.dump({

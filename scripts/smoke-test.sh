@@ -10,8 +10,11 @@ export TZ=Asia/Singapore   # display timezone; DB state uses UTC via timezone.py
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOOM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Config helper: LOOM_PYTHON (pipeline.python_bin) + loom_py + loom_cfg (R1)
+. "$SCRIPT_DIR/lib_config.sh"
+
 # Resolve paths from config
-DB=$(python3 -c "
+DB=$(loom_py -c "
 import yaml
 p = '$LOOM_ROOT/config/loom.yml'
 if __import__('pathlib').Path(p).exists():
@@ -19,7 +22,7 @@ if __import__('pathlib').Path(p).exists():
     print(d.get('db_path', ''))
 " 2>/dev/null)
 
-WIKI_DIR=$(python3 -c "
+WIKI_DIR=$(loom_py -c "
 import yaml
 p = '$LOOM_ROOT/config/loom.yml'
 if __import__('pathlib').Path(p).exists():
@@ -57,7 +60,7 @@ if [ -n "$DB" ] && [ -f "$DB" ]; then
     pass "DB exists: $DB"
 
     # Check for stuck running tasks
-    STUCK=$(python3 -c "
+    STUCK=$(loom_py -c "
 import sqlite3, time
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
@@ -72,7 +75,7 @@ conn.close()
     fi
 
     # Check for failed tasks growth
-    FAILED_COUNT=$(python3 -c "
+    FAILED_COUNT=$(loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
@@ -155,7 +158,7 @@ fi
 # ── Semantic check 3: Freshness — no articles older than 14 days ──
 # (2026-06-18 incident: old articles surfaced because pub_date wasn't filtered)
 if [ -f "$DIGEST_FILE" ]; then
-    OLD_ARTICLE_COUNT=$(python3 -c "
+    OLD_ARTICLE_COUNT=$(loom_py -c "
 import re
 from datetime import date, timedelta
 with open('$DIGEST_FILE') as f:
@@ -181,7 +184,7 @@ if [ -f "$DIGEST_FILE" ]; then
     ENTRY_COUNT=$(grep -cE '^\*\*[0-9]+\.' "$DIGEST_FILE" 2>/dev/null || echo "0")
     if [ "$ENTRY_COUNT" -gt 0 ]; then
         # Check if the line before each **N. entry is blank
-        BLANK_BEFORE=$(python3 -c "
+        BLANK_BEFORE=$(loom_py -c "
 with open('$DIGEST_FILE') as f:
     lines = f.readlines()
 entries = [i for i, l in enumerate(lines) if l.strip().startswith('**') and any(c.isdigit() for c in l[:5])]
@@ -202,7 +205,7 @@ fi
 
 # ── Semantic check 5: Source diversity — domain identity + per-source cap ──
 # (2026-09-08 incident: Simon Willison 5/9; Daring Fireball link-blog items mislabeled)
-if python3 -c "
+if loom_py -c "
 import pathlib, sys, tempfile
 sys.path.insert(0, '$SCRIPT_DIR')
 import curator
@@ -227,7 +230,7 @@ fi
 
 # ── Semantic check 6: Feed health — zero-output sources in last 14 days ──
 # (2026-09-08: Rachel by the Bay broken since 2023-10, unnoticed for 2 years)
-ZERO_FEEDS=$(python3 - "$LOOM_ROOT" <<'PYEOF'
+ZERO_FEEDS=$(loom_py - "$LOOM_ROOT" <<'PYEOF'
 import pathlib, re, datetime, sys, yaml
 root = pathlib.Path(sys.argv[1])
 cfg = yaml.safe_load(open(root / "config" / "rss-feeds.yml"))
@@ -264,7 +267,7 @@ fi
 # Check digest-state freshness
 STATE_FILE="$LOOM_ROOT/../TechLoom/data/digest-state.json"
 if [ -f "$STATE_FILE" ]; then
-    STATE_AGE=$(python3 -c "
+    STATE_AGE=$(loom_py -c "
 import json, time
 with open('$STATE_FILE') as f:
     d = json.load(f)
@@ -292,7 +295,7 @@ echo ""
 
 # 4. Provider probe
 echo "── Providers ──"
-PROBE_RESULT=$(python3 "$SCRIPT_DIR/ingest/probe.py" mimo 2>&1)
+PROBE_RESULT=$(loom_py "$SCRIPT_DIR/ingest/probe.py" mimo 2>&1)
 if echo "$PROBE_RESULT" | grep -q "^OK"; then
     pass "Mimo: $PROBE_RESULT"
 else
@@ -314,7 +317,7 @@ fi
 
 # 5. API key availability (new — verifies auth path for all modules)
 echo "── Auth ──"
-AUTH_OK=$(python3 -c "
+AUTH_OK=$(loom_py -c "
 import sys; sys.path.insert(0, '$SCRIPT_DIR')
 from ingest.providers import resolve_api_key
 try:
@@ -334,7 +337,7 @@ echo ""
 echo "── Resilience (ADR-003) ──"
 
 # 6a. Check for orphaned running tasks
-STUCK_NOW=$(python3 -c "
+STUCK_NOW=$(loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
@@ -350,7 +353,7 @@ fi
 
 # 6b. Check ingest heartbeat freshness
 HB_FILE="$LOOM_ROOT/../TechLoom/logs/ingest-heartbeat.txt"
-PENDING_COUNT=$(python3 -c "
+PENDING_COUNT=$(loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
@@ -360,7 +363,7 @@ conn.close()
 " 2>/dev/null || echo "0")
 
 if [ -f "$HB_FILE" ]; then
-    HB_AGE=$(python3 -c "
+    HB_AGE=$(loom_py -c "
 import time
 try:
     with open('$HB_FILE') as f:
@@ -395,7 +398,7 @@ else
 fi
 
 # 6c. Check pipeline checkpoint freshness
-PIPELINE_AGE=$(python3 -c "
+PIPELINE_AGE=$(loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
@@ -424,7 +427,7 @@ echo ""
 
 # 7. Structured log health (JSONL audit trail)
 echo "── Log Audit ──"
-JSONL_DIR=$(python3 -c "
+JSONL_DIR=$(loom_py -c "
 import yaml
 p = '$LOOM_ROOT/config/loom.yml'
 d = yaml.safe_load(open(p))
@@ -435,7 +438,7 @@ if [ -f "$TODAY_JSONL" ]; then
     LINE_COUNT=$(wc -l < "$TODAY_JSONL" | tr -d ' ')
     pass "Today's JSONL log exists ($LINE_COUNT entries)"
     # Verify last 10 lines are valid JSON
-    BAD_JSON=$(tail -10 "$TODAY_JSONL" | python3 -c "
+    BAD_JSON=$(tail -10 "$TODAY_JSONL" | loom_py -c "
 import sys, json
 bad = 0
 for line in sys.stdin:

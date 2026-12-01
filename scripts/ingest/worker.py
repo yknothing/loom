@@ -405,20 +405,90 @@ def _single_llm_call(
     }
 
 
+def repair_json_quotes(raw: str) -> str:
+    """Escape unescaped double quotes INSIDE JSON string values.
+
+    LLMs occasionally emit values like  {"title": "OpenAI 发布 "GPT-5" 模型"}
+    which is invalid JSON. A char-level scan tracks whether we are inside a
+    string; a quote that is NOT followed by a structural char (`,` `}` `]` `:`
+    or end) is treated as content and escaped. Already-valid JSON is untouched
+    because the caller only invokes this after json.loads has failed.
+
+    Returns the repaired text (best effort; may still be invalid — caller retries
+    json.loads and gives up if that fails too).
+    """
+    out = []
+    i, n = 0, len(raw)
+    in_str = False
+    structural_after = (",", "}", "]", ":")
+    while i < n:
+        c = raw[i]
+        if not in_str:
+            out.append(c)
+            if c == '"':
+                in_str = True
+            i += 1
+            continue
+        # inside a string
+        if c == "\\":
+            if i + 1 < n:
+                out.append(raw[i:i + 2])
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j >= n or raw[j] in structural_after:
+                # real terminator
+                out.append(c)
+                in_str = False
+            else:
+                # unescaped inner quote -> escape it
+                out.append('\\"')
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _parse_json_content(content: str):
-    """Parse JSON from LLM content string. Returns (parsed_dict, None) or (None, error_str)."""
+    """Parse JSON from LLM content string. Returns (parsed_dict, None) or (None, error_str).
+
+    On failure, tries one repair pass (escape unescaped inner quotes) before
+    giving up. The repair is logged so the rate is observable (R10).
+    """
     parsed = None
+    repaired = False
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError:
         json_match = re.search(r'\{[\s\S]*\}', content)
-        if json_match:
+        candidate = json_match.group() if json_match else None
+        if candidate:
             try:
-                parsed = json.loads(json_match.group())
+                parsed = json.loads(candidate)
             except json.JSONDecodeError:
-                return None, f"json_parse: content[:200]={content[:200]}"
+                # One repair attempt: escape unescaped inner quotes in string values
+                fixed = repair_json_quotes(candidate)
+                if fixed != candidate:
+                    try:
+                        parsed = json.loads(fixed)
+                        repaired = True
+                    except json.JSONDecodeError:
+                        parsed = None
+                if parsed is None:
+                    _log_event("json_parse_failed", level="WARNING",
+                               content_head=content[:200])
+                    return None, f"json_parse: content[:200]={content[:200]}"
     if parsed is None:
         return None, "json_parse: LLM returned non-JSON"
+    if repaired:
+        _log_event("json_quote_repair", level="WARNING", content_head=content[:120])
     return parsed, None
 
 
@@ -502,8 +572,6 @@ def _long_form_call(
             timeout=timeout,
             opener=opener,
             use_cache=use_cache,
-            reasoning_effort=prov.get("reasoning_effort"),
-            thinking=prov.get("thinking"),
         )
         total_inp += raw_result["input_tokens"]
         total_out += raw_result["output_tokens"]

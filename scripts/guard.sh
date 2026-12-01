@@ -75,9 +75,17 @@ check "R6: No mock/debug bypass in production code" \
 echo -n "🔍 R7: Core Python modules importable... "
 FAILED_IMPORTS=""
 cd "$LOOM_ROOT"
-# Only check modules that are actually imported by the pipeline
+# Only check modules that are actually imported by the pipeline.
+# R7/P4: use the configured interpreter (pipeline.python_bin) — bare python3 may be
+# 3.9 and unable to run `str | Path` annotations. Also assert yaml + feedparser import.
+. "$LOOM_ROOT/scripts/lib_config.sh"
+for dep in yaml feedparser; do
+    if ! loom_py -c "import $dep" 2>/dev/null; then
+        FAILED_IMPORTS="$FAILED_IMPORTS $dep"
+    fi
+done
 for mod in scripts.ingest.worker scripts.ingest.reflector scripts.ingest.providers scripts.ingest.prompts scripts.ingest.validator scripts.ingest.probe scripts.curator; do
-    if ! python3 -c "import $mod" 2>/dev/null; then
+    if ! loom_py -c "import $mod" 2>/dev/null; then
         FAILED_IMPORTS="$FAILED_IMPORTS $mod"
     fi
 done

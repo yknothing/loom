@@ -324,10 +324,12 @@ class TestCuratorStandaloneStateGuard:
         import curator
         import inspect
 
+        # 2026-11-30: save logic moved to maybe_save_digest_state(); main() must delegate
         source = inspect.getsource(curator.main)
-        # Should reference MIN_ARTICLES_FOR_STATE_SAVE
-        assert 'MIN_ARTICLES_FOR_STATE_SAVE' in source, \
-            "curator.main() must reference MIN_ARTICLES_FOR_STATE_SAVE"
+        assert 'maybe_save_digest_state(' in source, \
+            "curator.main() must call maybe_save_digest_state (which enforces the threshold)"
+        helper = inspect.getsource(curator.should_save_digest_state)
+        assert 'MIN_ARTICLES_FOR_STATE_SAVE' in helper and 'degraded' in helper
 
 
 # ────────────────────────────────────────────
@@ -338,14 +340,29 @@ class TestTinyDigestWarning:
     """Verify tiny digest triggers a warning in step_digest."""
 
     def test_step_digest_checks_digest_size(self):
-        """step_digest should check digest size and log warning if tiny."""
-        import pipeline_runner as pr
-        import inspect
+        """step_digest must treat a tiny digest as a failure (behavioural, not source-grep).
 
-        source = inspect.getsource(pr.step_digest)
-        # Should have a size check (< 500 chars triggers warning)
-        assert '500' in source or 'tiny_digest' in source, \
-            "step_digest must check digest size and log tiny_digest warning"
+        Replaced 2026-11-30: the old test only grepped step_digest source for '500'.
+        """
+        import pipeline_runner as pr
+        from unittest.mock import patch, MagicMock
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp())
+        db = tmp / "t.db"
+        conn = sqlite3.connect(str(db)); conn.close()
+        wiki = tmp / "wiki"; wiki.mkdir()
+        with patch.object(pr, "DB_PATH", db):
+            pr._ensure_pipeline_state_table()
+        cfg = {"pipeline": {"digest": {"min_chars": 500}}}
+        with patch.object(pr, "DB_PATH", db), patch.object(pr, "WIKI_DIR", wiki), \
+             patch.object(pr, "_load_yaml_config", lambda: cfg), \
+             patch.object(pr, "PIPELINE_LOG", tmp / "p.log"), \
+             patch.object(pr, "_run_child") as run:
+            run.return_value = MagicMock(returncode=0, stdout="x" * 11, stderr="")
+            ok = pr.step_digest(True, {})
+        assert ok is False, "11-char digest must be reported as failure"
+        assert not list((wiki / "daily").glob("*.md")), "tiny digest must not be written"
 
 
 # ────────────────────────────────────────────
