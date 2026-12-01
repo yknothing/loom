@@ -1370,7 +1370,9 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                 digest_ok = step_digest(ingest_ok, ingest_stats)
                 results["digest"] = digest_ok
                 if not digest_ok:
-                    _advance_digest_state("digest failed (recovery)")
+                    # 2026-11-30 semantics: failed digest keeps the marker in
+                    # place so the next healthy run re-curates the same window.
+                    _log("  🚫 Digest failed — marker intentionally NOT advanced (retry next run)")
             else:
                 _log("  [STEP:digest/5] Skipped (--skip-digest, today's digest exists)")
                 _advance_digest_state("skip-digest mode")
@@ -1380,8 +1382,10 @@ def run_pipeline(resume: bool = False, single_step: str = None,
             digest_ok = step_digest(ingest_ok, ingest_stats)
             results["digest"] = digest_ok
             if not digest_ok:
-                # RC2 fix: advance state marker on digest failure too
-                _advance_digest_state("digest failed")
+                # 2026-11-30 semantics (supersedes 2026-07-19 RC2 fix): a failed
+                # digest must NOT advance the marker — the articles stay in the
+                # window and the next healthy run curates them.
+                _log("  🚫 Digest failed — marker intentionally NOT advanced (retry next run)")
         else:
             _log("  ⏭️  Skipping digest (resume)")
 
