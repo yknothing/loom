@@ -82,6 +82,9 @@ providers:
     rpm: 5
 pipeline:
   timezone: Asia/Singapore
+  # RSS fetch subprocess budget. 117 sources with slow/dead feeds can exceed
+  # 10 min on a bad night (2026-12-02 00:00 run timed out at 600s).
+  fetch_timeout_seconds: 1200
   # ── Python interpreter used by every shell entrypoint (smart_runner / daily-pipeline /
   # watchdog-ingest / smoke-test) and by pipeline_runner subprocesses. System
   # /usr/bin/python3 is 3.9 and cannot run `str | Path` annotations.

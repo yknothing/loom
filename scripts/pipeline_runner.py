@@ -398,7 +398,7 @@ def step_fetch_rss() -> bool:
     result = _run_child(
         _python_cmd() + [str(SCRIPTS_DIR / "rss-fetch.py"),
                          "--timeout", "20", "--raw-dir", str(RAW_DIR)],
-        timeout=600,
+        timeout=int(cfg_get("pipeline.fetch_timeout_seconds", 1200)),
     )
 
     for line in result.stdout.splitlines():
