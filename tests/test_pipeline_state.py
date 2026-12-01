@@ -251,6 +251,15 @@ class TestSkipDigestFlag:
         monkeypatch.setattr(pr, '_log_header', lambda *a, **k: None)
         monkeypatch.setattr(pr, '_checkpoint', lambda *a, **k: None)
 
+        # 2026-11-30 recovery semantics: skip_digest only skips when today's
+        # digest is real; a missing/stub digest triggers recovery generation.
+        # Provide a real today-digest so the skip path is exercised.
+        wiki_dir = tmp_path / "wiki" / "daily"
+        wiki_dir.mkdir(parents=True, exist_ok=True)
+        today_digest = wiki_dir / f"{pr.TZ.now_display().strftime('%Y-%m-%d')}.md"
+        today_digest.write_text("# digest\n\n" + "x" * 1200)
+        monkeypatch.setattr(pr, 'WIKI_DIR', tmp_path / "wiki")
+
         # Mock all step functions so we don't hit real systems
         monkeypatch.setattr(pr, 'step_fetch_rss', lambda: True)
         monkeypatch.setattr(pr, 'step_enqueue', lambda: {"pending": 0, "done": 0, "failed": 0, "total": 0})
@@ -289,6 +298,13 @@ class TestSkipDigestFlag:
         monkeypatch.setattr(pr, '_log_header', lambda *a, **k: None)
         monkeypatch.setattr(pr, '_checkpoint', lambda *a, **k: None)
 
+        # Recovery precondition: a REAL today-digest must exist so skip holds
+        # (2026-11-30 semantics: missing/stub digest triggers recovery instead).
+        wiki_dir = tmp_path / "wiki" / "daily"
+        wiki_dir.mkdir(parents=True, exist_ok=True)
+        (wiki_dir / f"{pr.TZ.now_display().strftime('%Y-%m-%d')}.md").write_text("# digest\n\n" + "x" * 1200)
+        monkeypatch.setattr(pr, 'WIKI_DIR', tmp_path / "wiki")
+
         digest_called = []
         monkeypatch.setattr(pr, 'step_fetch_rss', lambda: True)
         monkeypatch.setattr(pr, 'step_enqueue', lambda: {"pending": 0, "done": 0, "failed": 0, "total": 0})
@@ -308,7 +324,45 @@ class TestSkipDigestFlag:
 
         pr.run_pipeline(skip_digest=True)
         assert len(digest_called) == 0, \
-            "step_digest must NOT be called when skip_digest=True"
+            "step_digest must NOT be called when skip_digest=True and today's digest is real"
+
+    def test_skip_digest_recovers_missing_digest(self, monkeypatch, tmp_path):
+        """skip_digest=True with a MISSING today-digest must run recovery
+        (step_digest IS called) — 2026-11-30 semantics."""
+        import pipeline_runner as pr
+
+        fake_db = tmp_path / "fake.db"
+        fake_db.write_text("")
+
+        monkeypatch.setattr(pr, '_log', lambda *a, **k: None)
+        monkeypatch.setattr(pr, '_log_step', lambda *a, **k: None)
+        monkeypatch.setattr(pr, '_log_header', lambda *a, **k: None)
+        monkeypatch.setattr(pr, '_checkpoint', lambda *a, **k: None)
+
+        wiki_dir = tmp_path / "wiki" / "daily"
+        wiki_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(pr, 'WIKI_DIR', tmp_path / "wiki")
+
+        digest_called = []
+        monkeypatch.setattr(pr, 'step_fetch_rss', lambda: True)
+        monkeypatch.setattr(pr, 'step_enqueue', lambda: {"pending": 0, "done": 0, "failed": 0, "total": 0})
+        monkeypatch.setattr(pr, 'step_ingest', lambda p: {"done": 0, "failed": 0, "remaining": 0})
+        monkeypatch.setattr(pr, 'step_sync_vault', lambda: True)
+        monkeypatch.setattr(pr, 'step_digest', lambda *a, **k: digest_called.append(True))
+        monkeypatch.setattr(pr, '_count_status', lambda s: 0)
+        monkeypatch.setattr(pr, '_ensure_pipeline_state_table', lambda: None)
+        monkeypatch.setattr(pr, '_reset_stale_pipeline_state', lambda: None)
+        monkeypatch.setattr(pr, '_write_pid', lambda: None)
+        monkeypatch.setattr(pr, '_remove_pid', lambda: None)
+
+        mock_raw = MagicMock()
+        mock_raw.glob.return_value = []
+        monkeypatch.setattr(pr, 'RAW_DIR', mock_raw)
+        monkeypatch.setattr(pr, 'DB_PATH', fake_db)
+
+        pr.run_pipeline(skip_digest=True)
+        assert len(digest_called) == 1, \
+            "missing today-digest under skip_digest must trigger recovery step_digest"
 
 
 # ────────────────────────────────────────────

@@ -9,7 +9,9 @@ Covers:
 """
 
 import json
+import re
 import sys
+from datetime import date
 import pytest
 from pathlib import Path
 from unittest.mock import patch
@@ -55,14 +57,26 @@ def pipeline_env(tmp_path):
 
 
 def _write_raw_file(raw_dir, filename, content=None):
-    """Write a minimal raw RSS file."""
+    """Write a minimal raw RSS file.
+
+    The leading YYYY-MM-DD of the filename (and the front-matter dates) are
+    normalized to today: recency decay demotes stale publish dates below
+    min_quality, so a hardcoded date turns this into a time-bomb fixture
+    (seen 2026-12-01: 2026-06-01 fixture decayed to zero after 6 months).
+    """
+    today = date.today().isoformat()
+    # swap a leading YYYY-MM-DD (if present) for today; else prepend today
+    if re.match(r"\d{4}-\d{2}-\d{2}-", filename):
+        filename = today + filename[10:]
+    else:
+        filename = today + "-" + filename
     if content is None:
         content = f"""---
 source: Test Feed
 url: https://example.com/{filename}
 url_hash: {filename[:12]}
-date: 2026-06-05
-fetched: 2026-06-05
+date: {today}
+fetched: {today}
 category: engineering
 priority: medium
 ---

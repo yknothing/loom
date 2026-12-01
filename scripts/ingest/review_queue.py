@@ -10,7 +10,7 @@ Thread-safe via write-to-temp-then-rename pattern.
 
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -107,6 +107,19 @@ def get_stats() -> dict:
     return stats
 
 
+def _parse_ts(value: str) -> datetime:
+    """Parse a stored ISO timestamp, defaulting naive stamps to UTC.
+
+    Legacy queue files contain naive ISO stamps (written before TZ-aware
+    storage); comparing them against tz-aware cutoffs raises TypeError
+    (2026-12-01: test_recency_decay / clear_resolved failures).
+    """
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def clear_resolved(older_than_days: int = 30):
     """Remove resolved items older than N days."""
     path = REVIEW_QUEUE_PATH
@@ -120,7 +133,7 @@ def clear_resolved(older_than_days: int = 30):
         if not (
             i["status"] == "resolved"
             and i.get("resolved_at")
-            and datetime.fromisoformat(i["resolved_at"]) < cutoff
+            and _parse_ts(i["resolved_at"]) < cutoff
         )
     ]
     if len(queue["items"]) < before:

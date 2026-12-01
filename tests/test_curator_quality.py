@@ -139,12 +139,14 @@ class TestRecencyDecay:
 
     def test_today_weight_is_1(self):
         """Article published today has full weight."""
-        w = curator._recency_weight(date.today())
+        # Decay date basis is the pipeline TZ (Asia/Singapore), same as
+        # _pub_date_from_filepath — not host-local date.today().
+        w = curator._recency_weight(curator.TZ.today())
         assert w == pytest.approx(1.0, abs=0.001)
 
     def test_7_days_half(self):
         """Article 7 days old has weight ≈ 0.5 (half-life definition)."""
-        old = date.today() - timedelta(days=7)
+        old = curator.TZ.today() - timedelta(days=7)
         w = curator._recency_weight(old)
         assert w == pytest.approx(0.5, abs=0.02)
 
@@ -619,7 +621,10 @@ class TestEffectiveScore:
         """Article from today: effective = quality × 1.0."""
         art = {
             "overall_score": 0.8,
-            "_pub_date": date.today(),
+            # Pipeline TZ (Asia/Singapore) is the decay date basis — same as
+            # _pub_date_from_filepath; host-local date.today() skews 1 day
+            # during the PST-morning/SGT-evening overlap.
+            "_pub_date": curator.TZ.today(),
         }
         score = curator._effective_score(art)
         assert score == pytest.approx(0.8, abs=0.01)

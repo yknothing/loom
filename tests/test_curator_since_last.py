@@ -18,11 +18,17 @@ import curator
 
 @pytest.fixture
 def tmp_env(tmp_path, monkeypatch):
-    """Set up a temp DB and state file path."""
+    """Set up a temp DB and state file path; LLM curation is mocked (these
+    tests assert state-file semantics, not model output — without the mock
+    main() would make real provider calls, R8 determinism)."""
     db_path = tmp_path / "data" / "task-queue.db"
     state_path = tmp_path / "data" / "digest-state.json"
     monkeypatch.setattr(curator, "DB_PATH", db_path)
     monkeypatch.setattr(curator, "DIGEST_STATE_PATH", state_path)
+    monkeypatch.setattr(
+        curator, "llm_curate",
+        lambda articles, top_n=10, **kwargs: list(articles)[:top_n],
+    )
     return {"db": db_path, "state": state_path, "root": tmp_path}
 
 
