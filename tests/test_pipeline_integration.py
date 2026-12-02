@@ -21,6 +21,30 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 
+
+
+def _fake_curate(candidates, top_n=10, **_kw):
+    """Deterministic stand-in for the curation LLM call.
+
+    These tests verify digest *formatting and pipeline integrity*; hitting a
+    live provider made them fail whenever that provider's rate limit was
+    exhausted (2026-12-02: zai 429 for the whole 5-hour window), which says
+    nothing about the code under test.
+    """
+    picked = []
+    for art in candidates[:top_n]:
+        enriched = dict(art)
+        enriched["_curation_reason"] = "测试入选理由：与 AI/科技主题直接相关"
+        enriched.setdefault("_short_summary", art.get("summary", ""))
+        picked.append(enriched)
+    return picked
+
+
+def _fake_review(articles, candidates, top_n=10, **_kw):
+    """Editorial review stub: PASS, so the digest is not degraded."""
+    return articles, {"verdict": "PASS", "violations": []}
+
+
 # ────────────────────────────────────────────
 # Fixtures
 # ────────────────────────────────────────────
@@ -318,11 +342,15 @@ class TestDigestFormat:
         queue._conn.commit()
         queue.close()
 
-        with patch("curator.DB_PATH", pipeline_env["db_str"]):
+        with patch("curator.DB_PATH", pipeline_env["db_str"]), \
+             patch("curator.llm_curate", side_effect=_fake_curate), \
+             patch("curator._editorial_review", side_effect=_fake_review):
             digest = generate_digest(top_n=10, days=30)
 
         assert "Test Article" in digest
         assert "洞见精选" in digest
+        assert "🎯" in digest, f"digest must carry an inclusion reason per item: {digest}"
+        assert "⚠️" not in digest, f"a healthy run must not show a degradation banner: {digest}"
 
     def test_empty_digest(self, pipeline_env):
         from curator import generate_digest
@@ -415,8 +443,11 @@ class TestPipelineSmoke:
 
         # QA Check 3: curator can generate digest from these results
         from curator import generate_digest
-        with patch("curator.DB_PATH", pipeline_env["db_str"]):
+        with patch("curator.DB_PATH", pipeline_env["db_str"]), \
+             patch("curator.llm_curate", side_effect=_fake_curate), \
+             patch("curator._editorial_review", side_effect=_fake_review):
             digest = generate_digest(top_n=10, days=30)
 
         assert "洞见精选" in digest
+        assert "⚠️" not in digest, f"integrity path must not degrade: {digest}"
         assert len(digest) > 100  # Not empty
