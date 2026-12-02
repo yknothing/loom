@@ -36,37 +36,12 @@ DIMENSION_COLUMNS = [
 # SQLite does not support ALTER TABLE ADD COLUMN ... GENERATED ALWAYS AS STORED.
 OVERALL_SCORE_COLUMN = ("overall_score", "REAL")
 
-TRIGGER_SQL = """
-DROP TRIGGER IF EXISTS trg_overall_score_insert;
-CREATE TRIGGER trg_overall_score_insert
-AFTER INSERT ON ingest_results
-FOR EACH ROW
-WHEN NEW.overall_score IS NULL
-BEGIN
-    UPDATE ingest_results SET overall_score = (
-        COALESCE(NEW.info_density, 0) +
-        COALESCE(NEW.analytical_depth, 0) +
-        COALESCE(NEW.uniqueness, 0) +
-        COALESCE(NEW.novelty, 0) +
-        COALESCE(NEW.timeliness, 0)
-    ) / 5.0 WHERE id = NEW.id;
-END;
+# Single source of truth: the same trigger SQL that TaskQueue applies on every
+# connect. Duplicating it here previously let an older, zero-filling version
+# resurrect itself whenever this migration was re-run.
+from .task_queue import _OVERALL_SCORE_TRIGGERS
 
-DROP TRIGGER IF EXISTS trg_overall_score_update;
-CREATE TRIGGER trg_overall_score_update
-AFTER UPDATE OF info_density, analytical_depth, uniqueness, novelty, timeliness
-ON ingest_results
-FOR EACH ROW
-BEGIN
-    UPDATE ingest_results SET overall_score = (
-        COALESCE(NEW.info_density, 0) +
-        COALESCE(NEW.analytical_depth, 0) +
-        COALESCE(NEW.uniqueness, 0) +
-        COALESCE(NEW.novelty, 0) +
-        COALESCE(NEW.timeliness, 0)
-    ) / 5.0 WHERE id = NEW.id;
-END;
-"""
+TRIGGER_SQL = _OVERALL_SCORE_TRIGGERS
 
 
 def column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:

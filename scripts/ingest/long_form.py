@@ -223,6 +223,22 @@ def segment_by_outline(content: str, outline: list[dict]) -> list[Tuple[int, str
     return _cap_segments(segments)
 
 
+# The synthesis prompt must request exactly the dimensions ingest_results
+# stores. Both branches previously disagreed with the writer: the single-segment
+# branch named no quality fields at all and the multi-segment branch asked for
+# `multi_quality_score` with `actionability` instead of `novelty`, so long-form
+# articles landed with five zero dimensions and overall_score 0.0.
+_QUALITY_SKELETON = (
+    '  "source_quality": {\n'
+    '    "information_density": 0.0,\n'
+    '    "analytical_depth": 0.0,\n'
+    '    "uniqueness": 0.0,\n'
+    '    "novelty": 0.0,\n'
+    '    "timeliness": 0.0\n'
+    '  }'
+)
+
+
 def cross_segment_synthesis_prompt(analyses: list[dict]) -> str:
     """
     Build prompt to synthesize multiple segment analyses into one final result.
@@ -243,9 +259,23 @@ def cross_segment_synthesis_prompt(analyses: list[dict]) -> str:
             "以下是一篇长文章的单段分析结果。请将其综合整理为标准的深度摘要格式。\n\n"
             f"## 分析结果\n{analysis_json}\n\n"
             "## 输出要求\n"
-            "请输出标准的深度摘要 JSON 结构,包含: title_zh, title_en, summary_zh, "
-            "category, tags, people, orgs, key_insights, sentiment, quality_score, "
-            "related_topics, multi_quality_score, contradiction_flags, gap_indicators。\n"
+            "请输出以下 JSON 结构(不要包含 markdown 代码块标记):\n\n"
+            "{\n"
+            '  "title_zh": "简洁的中文标题",\n'
+            '  "title_en": "Original English Title",\n'
+            '  "summary_zh": "3-5句话的深度中文摘要",\n'
+            '  "category": "ai|engineering|business|science|culture|opinion|security|hardware|other",\n'
+            '  "tags": ["tag1", "tag2"],\n'
+            '  "people": [{"name": "人名", "role": "角色", "org": "组织"}],\n'
+            '  "orgs": ["组织名"],\n'
+            '  "key_insights": ["洞察1", "洞察2"],\n'
+            '  "sentiment": "positive|neutral|negative|critical",\n'
+            '  "quality_score": 0.8,\n'
+            '  "related_topics": ["主题1"],\n'
+            + _QUALITY_SKELETON + ',\n'
+            '  "contradiction_flags": [],\n'
+            '  "gap_indicators": []\n'
+            "}\n\n"
             "不要输出 JSON 之外的内容。不要 ```json 标记。"
         )
 
@@ -264,7 +294,7 @@ def cross_segment_synthesis_prompt(analyses: list[dict]) -> str:
         "1. 将各分段的摘要合并为一篇连贯的整体摘要(summary_zh)。\n"
         "2. 去重并合并标签(tags)、人物(people)、组织(orgs)。\n"
         "3. 综合所有分段的 key_insights,保留最有价值的洞察。\n"
-        "4. 综合质量评分(multi_quality_score)取各分段的加权平均。\n"
+        "4. 综合质量评分(source_quality)取各分段 source_quality 的加权平均,缺失的维度留空不要编造。\n"
         "5. 合并 contradiction_flags 和 gap_indicators。\n\n"
         "## 输出要求\n"
         "请输出以下 JSON 结构(不要包含 markdown 代码块标记):\n\n"
@@ -280,14 +310,7 @@ def cross_segment_synthesis_prompt(analyses: list[dict]) -> str:
         '  "sentiment": "positive|neutral|negative|critical",\n'
         '  "quality_score": 0.8,\n'
         '  "related_topics": ["主题1"],\n'
-        '  "multi_quality_score": {\n'
-        '    "information_density": 0.0,\n'
-        '    "analytical_depth": 0.0,\n'
-        '    "actionability": 0.0,\n'
-        '    "uniqueness": 0.0,\n'
-        '    "timeliness": 0.0,\n'
-        '    "overall": 0.0\n'
-        '  },\n'
+        + _QUALITY_SKELETON + ',\n'
         '  "contradiction_flags": [],\n'
         '  "gap_indicators": []\n'
         '}\n\n'

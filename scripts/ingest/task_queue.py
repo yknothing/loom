@@ -11,6 +11,7 @@ Provides persistent task queue with:
 """
 
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
@@ -75,15 +76,26 @@ DROP TRIGGER IF EXISTS trg_overall_score_insert;
 CREATE TRIGGER trg_overall_score_insert
 AFTER INSERT ON ingest_results
 FOR EACH ROW
-WHEN NEW.overall_score IS NULL
 BEGIN
-    UPDATE ingest_results SET overall_score = (
-        COALESCE(NEW.info_density, 0) +
-        COALESCE(NEW.analytical_depth, 0) +
-        COALESCE(NEW.uniqueness, 0) +
-        COALESCE(NEW.novelty, 0) +
-        COALESCE(NEW.timeliness, 0)
-    ) / 5.0 WHERE id = NEW.id;
+    UPDATE ingest_results SET overall_score = CASE
+        WHEN NEW.info_density IS NULL AND NEW.analytical_depth IS NULL
+         AND NEW.uniqueness IS NULL AND NEW.novelty IS NULL
+         AND NEW.timeliness IS NULL
+        THEN NULL
+        ELSE (
+            COALESCE(NEW.info_density, 0) +
+            COALESCE(NEW.analytical_depth, 0) +
+            COALESCE(NEW.uniqueness, 0) +
+            COALESCE(NEW.novelty, 0) +
+            COALESCE(NEW.timeliness, 0)
+        ) / (
+            (NEW.info_density IS NOT NULL) +
+            (NEW.analytical_depth IS NOT NULL) +
+            (NEW.uniqueness IS NOT NULL) +
+            (NEW.novelty IS NOT NULL) +
+            (NEW.timeliness IS NOT NULL)
+        )
+    END WHERE id = NEW.id;
 END;
 
 DROP TRIGGER IF EXISTS trg_overall_score_update;
@@ -92,13 +104,25 @@ AFTER UPDATE OF info_density, analytical_depth, uniqueness, novelty, timeliness
 ON ingest_results
 FOR EACH ROW
 BEGIN
-    UPDATE ingest_results SET overall_score = (
-        COALESCE(NEW.info_density, 0) +
-        COALESCE(NEW.analytical_depth, 0) +
-        COALESCE(NEW.uniqueness, 0) +
-        COALESCE(NEW.novelty, 0) +
-        COALESCE(NEW.timeliness, 0)
-    ) / 5.0 WHERE id = NEW.id;
+    UPDATE ingest_results SET overall_score = CASE
+        WHEN NEW.info_density IS NULL AND NEW.analytical_depth IS NULL
+         AND NEW.uniqueness IS NULL AND NEW.novelty IS NULL
+         AND NEW.timeliness IS NULL
+        THEN NULL
+        ELSE (
+            COALESCE(NEW.info_density, 0) +
+            COALESCE(NEW.analytical_depth, 0) +
+            COALESCE(NEW.uniqueness, 0) +
+            COALESCE(NEW.novelty, 0) +
+            COALESCE(NEW.timeliness, 0)
+        ) / (
+            (NEW.info_density IS NOT NULL) +
+            (NEW.analytical_depth IS NOT NULL) +
+            (NEW.uniqueness IS NOT NULL) +
+            (NEW.novelty IS NOT NULL) +
+            (NEW.timeliness IS NOT NULL)
+        )
+    END WHERE id = NEW.id;
 END;
 
 CREATE INDEX IF NOT EXISTS idx_status ON ingest_tasks(status);
@@ -117,6 +141,114 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     total_output_tokens INTEGER DEFAULT 0,
     status TEXT DEFAULT 'running'
 );
+"""
+
+
+# ── source_quality contract ───────────────────────────────────────────────
+# The DB stores five dimensions, but the prompts have historically emitted two
+# vocabularies: `source_quality` (single-shot / stage 1: information_density,
+# analytical_depth, uniqueness, novelty, timeliness) and `multi_quality_score`
+# (stage 2 / long-form synthesis: same keys but `actionability` instead of
+# `novelty`). complete_task used to read only the first one, so every long-form
+# article was written with five zeros. Both spellings are accepted here, and an
+# absent dimension stays NULL: curator ranks with
+# COALESCE(overall_score, quality_score), and a stored 0.0 would override that
+# fallback and pin a good article to the bottom of the queue.
+_QUALITY_DIMENSIONS = (
+    ("info_density", ("information_density", "info_density")),
+    ("analytical_depth", ("analytical_depth",)),
+    ("uniqueness", ("uniqueness",)),
+    ("novelty", ("novelty",)),
+    ("timeliness", ("timeliness",)),
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _quality_block(result: dict, stage: str) -> dict:
+    """Return the quality dict for this result, whichever spelling it uses."""
+    if isinstance(result.get("source_quality"), dict):
+        return result["source_quality"]
+    if isinstance(result.get("multi_quality_score"), dict):
+        return result["multi_quality_score"]
+    if stage == "two_stage":
+        stage1 = result.get("_stage1_analysis") or {}
+        if isinstance(stage1.get("source_quality"), dict):
+            return stage1["source_quality"]
+    return {}
+
+
+def extract_quality_dimensions(result: dict, stage: str = "single") -> tuple:
+    """Map a result's quality block onto the five DB columns (None when absent)."""
+    block = _quality_block(result, stage)
+    values = []
+    for _column, aliases in _QUALITY_DIMENSIONS:
+        value = None
+        for key in aliases:
+            if block.get(key) is not None:
+                value = block[key]
+                break
+        values.append(value)
+    if not block:
+        logger.warning(
+            "source_quality_missing: no quality block in result (stage=%s, title=%r); "
+            "dimensions stored as NULL", stage,
+            (result.get("title_zh") or result.get("title_en") or "")[:60],
+        )
+    return tuple(values)
+
+
+# overall_score is derived, never authored. Computing it from COALESCE(dim, 0)
+# over a fixed denominator of 5 turned "no quality data" into "score 0", and
+# curator ranks by COALESCE(overall_score, quality_score) — so an unknown score
+# silently demoted a good article instead of falling back to quality_score.
+# The triggers therefore: (a) leave overall_score NULL when every dimension is
+# unknown, and (b) average only the dimensions that were actually supplied.
+_OVERALL_SCORE_TRIGGERS = """
+DROP TRIGGER IF EXISTS trg_overall_score_insert;
+CREATE TRIGGER trg_overall_score_insert
+AFTER INSERT ON ingest_results
+FOR EACH ROW
+BEGIN
+    UPDATE ingest_results SET overall_score = CASE
+        WHEN NEW.info_density IS NULL AND NEW.analytical_depth IS NULL
+         AND NEW.uniqueness IS NULL AND NEW.novelty IS NULL
+         AND NEW.timeliness IS NULL
+        THEN NULL
+        ELSE (
+            COALESCE(NEW.info_density, 0) + COALESCE(NEW.analytical_depth, 0) +
+            COALESCE(NEW.uniqueness, 0) + COALESCE(NEW.novelty, 0) +
+            COALESCE(NEW.timeliness, 0)
+        ) / (
+            (NEW.info_density IS NOT NULL) + (NEW.analytical_depth IS NOT NULL) +
+            (NEW.uniqueness IS NOT NULL) + (NEW.novelty IS NOT NULL) +
+            (NEW.timeliness IS NOT NULL)
+        )
+    END WHERE id = NEW.id;
+END;
+
+DROP TRIGGER IF EXISTS trg_overall_score_update;
+CREATE TRIGGER trg_overall_score_update
+AFTER UPDATE OF info_density, analytical_depth, uniqueness, novelty, timeliness
+ON ingest_results
+FOR EACH ROW
+BEGIN
+    UPDATE ingest_results SET overall_score = CASE
+        WHEN NEW.info_density IS NULL AND NEW.analytical_depth IS NULL
+         AND NEW.uniqueness IS NULL AND NEW.novelty IS NULL
+         AND NEW.timeliness IS NULL
+        THEN NULL
+        ELSE (
+            COALESCE(NEW.info_density, 0) + COALESCE(NEW.analytical_depth, 0) +
+            COALESCE(NEW.uniqueness, 0) + COALESCE(NEW.novelty, 0) +
+            COALESCE(NEW.timeliness, 0)
+        ) / (
+            (NEW.info_density IS NOT NULL) + (NEW.analytical_depth IS NOT NULL) +
+            (NEW.uniqueness IS NOT NULL) + (NEW.novelty IS NOT NULL) +
+            (NEW.timeliness IS NOT NULL)
+        )
+    END WHERE id = NEW.id;
+END;
 """
 
 
@@ -187,37 +319,7 @@ class TaskQueue:
 
         # Trigger: auto-compute overall_score from the five dimension columns.
         # Equivalent to GENERATED ALWAYS AS ((d1+...+d5)/5.0) STORED.
-        self._conn.executescript("""
-            DROP TRIGGER IF EXISTS trg_overall_score_insert;
-            CREATE TRIGGER trg_overall_score_insert
-            AFTER INSERT ON ingest_results
-            FOR EACH ROW
-            WHEN NEW.overall_score IS NULL
-            BEGIN
-                UPDATE ingest_results SET overall_score = (
-                    COALESCE(NEW.info_density, 0) +
-                    COALESCE(NEW.analytical_depth, 0) +
-                    COALESCE(NEW.uniqueness, 0) +
-                    COALESCE(NEW.novelty, 0) +
-                    COALESCE(NEW.timeliness, 0)
-                ) / 5.0 WHERE id = NEW.id;
-            END;
-
-            DROP TRIGGER IF EXISTS trg_overall_score_update;
-            CREATE TRIGGER trg_overall_score_update
-            AFTER UPDATE OF info_density, analytical_depth, uniqueness, novelty, timeliness
-            ON ingest_results
-            FOR EACH ROW
-            BEGIN
-                UPDATE ingest_results SET overall_score = (
-                    COALESCE(NEW.info_density, 0) +
-                    COALESCE(NEW.analytical_depth, 0) +
-                    COALESCE(NEW.uniqueness, 0) +
-                    COALESCE(NEW.novelty, 0) +
-                    COALESCE(NEW.timeliness, 0)
-                ) / 5.0 WHERE id = NEW.id;
-            END;
-        """)
+        self._conn.executescript(_OVERALL_SCORE_TRIGGERS)
 
         self._conn.commit()
 
@@ -274,14 +376,9 @@ class TaskQueue:
             WHERE id = ?
         """, (model, input_tokens, output_tokens, stage, content_hash, task_id))
 
-        # Extract source_quality dimensions from LLM response
-        # Two-stage: source_quality lives in Stage 1 analysis
-        # Single-shot / long_form: source_quality is in the top-level result
-        if stage == "two_stage":
-            stage1 = result.get("_stage1_analysis", {})
-            source_quality = stage1.get("source_quality", {})
-        else:
-            source_quality = result.get("source_quality", {})
+        # Five-dimension source quality: accepts either prompt vocabulary and
+        # stores NULL (not 0) for dimensions the model did not report.
+        quality_dims = extract_quality_dimensions(result, stage)
 
         self._conn.execute("""
             INSERT INTO ingest_results (
@@ -308,11 +405,7 @@ class TaskQueue:
             merge_action,
             segment_count,
             segments_json,
-            source_quality.get("information_density", 0),
-            source_quality.get("analytical_depth", 0),
-            source_quality.get("uniqueness", 0),
-            source_quality.get("novelty", 0),
-            source_quality.get("timeliness", 0),
+            *quality_dims,
         ))
         self._conn.commit()
 
