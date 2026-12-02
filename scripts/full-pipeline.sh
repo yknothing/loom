@@ -62,7 +62,7 @@ BEFORE_PENDING=$(python3 -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=\"pending\"')
+cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=?', ("pending",))
 print(cur.fetchone()[0])
 conn.close()
 ")
@@ -71,7 +71,7 @@ BEFORE_DONE=$(python3 -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=\"done\"')
+cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=?', ("done",))
 print(cur.fetchone()[0])
 conn.close()
 ")
@@ -145,7 +145,7 @@ PENDING=$(python3 -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=\"pending\"')
+cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=?', ("pending",))
 print(cur.fetchone()[0])
 conn.close()
 ")
@@ -169,7 +169,7 @@ AFTER_DONE=$(python3 -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=\"done\"')
+cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=?', ("done",))
 print(cur.fetchone()[0])
 conn.close()
 ")
@@ -293,7 +293,7 @@ DONE_COUNT=$(python3 -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=\"done\"')
+cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=?', ("done",))
 print(cur.fetchone()[0])
 conn.close()
 ")

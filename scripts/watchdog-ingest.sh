@@ -34,7 +34,7 @@ else
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('UPDATE ingest_tasks SET status=\"pending\", started_at=NULL WHERE status=\"running\"')
+cur.execute('UPDATE ingest_tasks SET status=?, started_at=NULL WHERE status=?', ("pending", "running"))
 if cur.rowcount > 0:
     print(f'RESET: {cur.rowcount} orphaned running tasks → pending')
 conn.commit()
@@ -47,7 +47,7 @@ PENDING=$(loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=\"pending\"')
+cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=?', ("pending",))
 print(cur.fetchone()[0])
 conn.close()
 ")

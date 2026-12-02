@@ -68,14 +68,7 @@ MAX_COOLDOWNS=3       # max consecutive cooldowns before giving up
 echo "🧠 Smart Ingest Runner started at $(date)" | tee -a "$LOG"
 
 check_pending() {
-    loom_py -c "
-import sqlite3
-conn = sqlite3.connect('$DB')
-cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status="pending"')
-print(cur.fetchone()[0])
-conn.close()
-"
+    loom_py "$SCRIPT_DIR/ingest/count_pending.py" "$DB"
 }
 
 probe_provider() {
