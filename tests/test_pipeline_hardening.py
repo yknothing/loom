@@ -516,3 +516,79 @@ def _exec_inline(cmd):
     finally:
         sys.argv = old_argv
     return subprocess.CompletedProcess(cmd, rc, out.getvalue(), err.getvalue())
+
+
+# ── RC5: smart_runner helper path resolution (2026-12-02 incident) ──
+# smart_runner.sh lives in scripts/ingest/, so SCRIPT_DIR == scripts/ingest.
+# check_pending() referenced "$SCRIPT_DIR/ingest/count_pending.py" — a doubled
+# path that never existed. python3 exited 2 with "No such file or directory"
+# (stderr swallowed into the parent's PIPE), check_pending returned "", the
+# numeric guard `[ "$pending" -le 0 ]` errored instead of breaking, and the
+# runner spun on "⏳  pending" forever while the queue stayed at 68 tasks.
+
+class TestSmartRunnerHelperPaths:
+    def _check_pending_expr(self) -> str:
+        text = (SCRIPTS_DIR / "ingest" / "smart_runner.sh").read_text()
+        m = re.search(r"check_pending\(\)\s*\{\s*\n\s*(.+?)\n\s*\}", text)
+        assert m, "check_pending() not found in smart_runner.sh"
+        return m.group(1).strip()
+
+    def test_check_pending_returns_a_count(self, tmp_path):
+        """Executing the real check_pending body must print the pending count.
+
+        Uses a temp DB with exactly 2 pending rows so the assertion is about
+        behaviour (a number comes out) not about the text of the command.
+        """
+        db = tmp_path / "queue.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE ingest_tasks (id INTEGER PRIMARY KEY, status TEXT)")
+        conn.executemany("INSERT INTO ingest_tasks (status) VALUES (?)",
+                         [("pending",), ("pending",), ("done",)])
+        conn.commit()
+        conn.close()
+
+        expr = self._check_pending_expr()
+        # Substitute the uv-based interpreter with the local python3: this test
+        # is about path resolution, not about interpreter bootstrap.
+        harness = (
+            f'source {SCRIPTS_DIR}/lib_config.sh\n'
+            f'SCRIPT_DIR={SCRIPTS_DIR / "ingest"}\n'
+            f'DB={db}\n'
+            'loom_py() { python3 "$@"; }\n'
+            f'{expr}\n'
+        )
+        out = subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
+        assert out.returncode == 0, (
+            f"check_pending failed (rc={out.returncode}); stderr={out.stderr[-300:]}")
+        assert out.stdout.strip() == "2", (
+            f"check_pending printed {out.stdout!r} (stderr={out.stderr[-300:]!r}); "
+            "expected the pending count 2")
+
+    def test_every_script_dir_reference_exists(self):
+        """No '$SCRIPT_DIR/...' reference may point at a missing file."""
+        text = (SCRIPTS_DIR / "ingest" / "smart_runner.sh").read_text()
+        refs = re.findall(r'"\$SCRIPT_DIR/([^"$\s]+)"', text)
+        assert refs, "no $SCRIPT_DIR file references found — test would be vacuous"
+        missing = [r for r in refs if not (SCRIPTS_DIR / "ingest" / r).exists()]
+        assert missing == [], f"smart_runner.sh references missing files: {missing}"
+
+
+class TestCountPendingFailsLoudly:
+    """count_pending.py must never answer '0' for an unusable database:
+    a silent 0 makes the runner print '✅ All tasks complete!' (R5/R7)."""
+
+    def test_missing_db_exits_nonzero(self, tmp_path):
+        from ingest import count_pending
+        missing = tmp_path / "nope.db"
+        with patch.object(sys, "argv", ["count_pending.py", str(missing)]):
+            rc = count_pending.main()
+        assert rc != 0, "missing database must be a hard failure, not a count of 0"
+        assert not missing.exists(), "must not create an empty DB as a side effect"
+
+    def test_missing_table_exits_nonzero(self, tmp_path):
+        from ingest import count_pending
+        db = tmp_path / "empty.db"
+        sqlite3.connect(str(db)).close()
+        with patch.object(sys, "argv", ["count_pending.py", str(db)]):
+            rc = count_pending.main()
+        assert rc != 0, "DB without ingest_tasks table must fail loudly"

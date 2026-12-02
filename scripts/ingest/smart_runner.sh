@@ -67,8 +67,11 @@ MAX_COOLDOWNS=3       # max consecutive cooldowns before giving up
 
 echo "🧠 Smart Ingest Runner started at $(date)" | tee -a "$LOG"
 
+# NOTE: SCRIPT_DIR is already scripts/ingest — do NOT re-append "ingest/".
+# The doubled path made python3 exit 2 => empty count => infinite "⏳ pending"
+# spin (2026-12-02 incident; covered by tests/test_pipeline_hardening.py).
 check_pending() {
-    loom_py "$SCRIPT_DIR/ingest/count_pending.py" "$DB"
+    loom_py "$SCRIPT_DIR/count_pending.py" "$DB"
 }
 
 probe_provider() {
@@ -115,6 +118,12 @@ run_batch() {
     local prov="$1"
     local count
     count=$(check_pending)
+    case "$count" in
+        ''|*[!0-9]*)
+            echo "❌ run_batch: non-numeric pending count [${count}]" >&2
+            return 1
+            ;;
+    esac
     local batch=$((count < MAX_BATCH ? count : MAX_BATCH))
 
     if [ "$batch" -le 0 ]; then
@@ -167,6 +176,14 @@ cooldown_count=0
 
 while true; do
     pending=$(check_pending)
+    # Fail loudly on a non-numeric count: an empty value silently turned the
+    # "queue drained" check into an arithmetic error and spun forever.
+    case "$pending" in
+        ''|*[!0-9]*)
+            echo "❌ check_pending returned non-numeric [${pending}] — aborting (see $LOG)" | tee -a "$LOG"
+            exit 1
+            ;;
+    esac
     if [ "$pending" -le 0 ]; then
         echo "✅ All tasks complete!" | tee -a "$LOG"
         break
@@ -183,7 +200,11 @@ while true; do
     fi
 
     # Run batch regardless of probe result
-    read done_count failed_count <<< $(run_batch "$provider")
+    if ! batch_out=$(run_batch "$provider"); then
+        echo "❌ Batch aborted — pending count unreadable" | tee -a "$LOG"
+        exit 1
+    fi
+    read done_count failed_count <<< "$batch_out"
 
     local_total=$((done_count + failed_count))
     echo "  📊 Batch result: $done_count done, $failed_count failed (total: $local_total)" | tee -a "$LOG"
