@@ -762,6 +762,22 @@ def _count_status(status: str) -> int:
     return row[0] if row else 0
 
 
+def _foreign_parallel_runner_alive() -> bool:
+    """True if ANY parallel_runner process exists on this host.
+
+    parallel_runner is invoked as ``python -m scripts.ingest.parallel_runner``
+    and does not record its DB path on the command line, so this scan cannot
+    tell which queue a matching process is working on. It exists only to catch
+    runners started without the lock file; the lock PID stays authoritative.
+    """
+    try:
+        r = subprocess.run(["pgrep", "-f", r"scripts[.]ingest[.]parallel_runner"],
+                           capture_output=True, text=True, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def _smart_runner_alive() -> bool:
     """True if a Smart Runner / parallel_runner is alive (lock PID + kill -0)."""
     pid = None
@@ -771,12 +787,7 @@ def _smart_runner_alive() -> bool:
         pid = None
     if pid is not None and _pid_alive(pid):
         return True
-    try:
-        r = subprocess.run(["pgrep", "-f", r"scripts[.]ingest[.]parallel_runner"],
-                           capture_output=True, text=True, timeout=5)
-        return r.returncode == 0
-    except Exception:
-        return False
+    return _foreign_parallel_runner_alive()
 
 
 def _reset_stuck_tasks():

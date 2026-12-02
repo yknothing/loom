@@ -249,6 +249,23 @@ class TestChildProcessGroupShutdown:
 # ── RC3b: reset guard ────────────────────────────────────────
 
 class TestResetStuckTasksGuard:
+    """Reset is a recovery action; it must be driven ONLY by runner evidence.
+
+    The host-wide pgrep fallback is stubbed here so the result does not depend
+    on whether a real ingest runner happens to be alive on the test machine
+    (2026-12-02: a live pipeline made these two tests fail spuriously).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_host_runner(self, monkeypatch):
+        monkeypatch.setattr(pr, "_foreign_parallel_runner_alive", lambda: False)
+
+    def _status(self, env, tid):
+        conn = sqlite3.connect(str(env["db"]))
+        st = conn.execute("SELECT status FROM ingest_tasks WHERE id=?", (tid,)).fetchone()[0]
+        conn.close()
+        return st
+
     def test_no_reset_while_runner_alive(self, env, monkeypatch):
         tid = _insert_task(env, "running")
         # A live process standing in for the ingest runner
@@ -258,22 +275,24 @@ class TestResetStuckTasksGuard:
             lock.write_text(str(live.pid))
             monkeypatch.setattr(pr, "SMART_RUNNER_LOCK", lock)
             pr._reset_stuck_tasks()
-            conn = sqlite3.connect(str(env["db"]))
-            st = conn.execute("SELECT status FROM ingest_tasks WHERE id=?", (tid,)).fetchone()[0]
-            conn.close()
-            assert st == "running", "tasks must not be reset while runner is alive"
+            assert self._status(env, tid) == "running", "tasks must not be reset while runner is alive"
         finally:
             live.kill()
             live.wait()
+
+    def test_no_reset_when_only_host_scan_finds_runner(self, env, monkeypatch):
+        """A runner started without the lock still protects running tasks."""
+        tid = _insert_task(env, "running")
+        monkeypatch.setattr(pr, "SMART_RUNNER_LOCK", env["tmp"] / "absent.lock")
+        monkeypatch.setattr(pr, "_foreign_parallel_runner_alive", lambda: True)
+        pr._reset_stuck_tasks()
+        assert self._status(env, tid) == "running"
 
     def test_resets_when_no_runner(self, env, monkeypatch):
         tid = _insert_task(env, "running")
         monkeypatch.setattr(pr, "SMART_RUNNER_LOCK", env["tmp"] / "absent.lock")
         pr._reset_stuck_tasks()
-        conn = sqlite3.connect(str(env["db"]))
-        st = conn.execute("SELECT status FROM ingest_tasks WHERE id=?", (tid,)).fetchone()[0]
-        conn.close()
-        assert st == "pending"
+        assert self._status(env, tid) == "pending"
 
     def test_resets_when_stale_lock(self, env, monkeypatch):
         tid = _insert_task(env, "running")
@@ -282,10 +301,7 @@ class TestResetStuckTasksGuard:
         lock.write_text(str(dead.pid))
         monkeypatch.setattr(pr, "SMART_RUNNER_LOCK", lock)
         pr._reset_stuck_tasks()
-        conn = sqlite3.connect(str(env["db"]))
-        st = conn.execute("SELECT status FROM ingest_tasks WHERE id=?", (tid,)).fetchone()[0]
-        conn.close()
-        assert st == "pending"
+        assert self._status(env, tid) == "pending"
 
 
 # ── RC4/P4: config-driven budget & interpreter ───────────────
@@ -592,3 +608,65 @@ class TestCountPendingFailsLoudly:
         with patch.object(sys, "argv", ["count_pending.py", str(db)]):
             rc = count_pending.main()
         assert rc != 0, "DB without ingest_tasks table must fail loudly"
+
+
+class TestIngestTaskIdObservability:
+    """Every ingest outcome must be loggable against its DB row (R10).
+
+    2026-12-02: parallel_runner logged task_id=null for every completed task,
+    so a failure could not be correlated with the ingest_tasks row it came
+    from. The result dict simply never carried the id.
+    """
+
+    def _queue_with_one_pending_task(self, tmp_path):
+        """Create a DB with exactly one pending task; return (db, id)."""
+        from ingest.task_queue import TaskQueue
+        db = tmp_path / "queue.db"
+        q = TaskQueue(str(db))
+        article = tmp_path / "art.md"
+        article.write_text("# Title\n\nbody")
+        q.init_queue([str(article)])
+        row = q._conn.execute(
+            "SELECT id FROM ingest_tasks WHERE status = 'pending'").fetchone()
+        q.close()
+        assert row is not None, "no pending task was created"
+        return db, row[0]
+
+    def _success_result(self, **kw):
+        return {"success": True, "result": {"title_en": "Title"},
+                "input_tokens": 1, "output_tokens": 2, "latency_ms": 5}
+
+    def _failure_result(self, **kw):
+        return {"success": False, "error": "boom", "error_log": [],
+                "input_tokens": 0, "output_tokens": 0, "latency_ms": 1}
+
+    def test_completed_task_reports_its_id(self, tmp_path, monkeypatch):
+        from ingest import parallel_runner as pr
+        from ingest import worker
+
+        db, task_id = self._queue_with_one_pending_task(tmp_path)
+        monkeypatch.setattr(pr, "DB_PATH", db)
+        monkeypatch.setattr(worker, "call_llm", self._success_result)
+        monkeypatch.setattr("ingest.wiki_writer.write_ingest_result", lambda r: [])
+        monkeypatch.setattr("ingest.wiki_writer.append_log", lambda **kw: None)
+
+        out = pr.work_one_task("http://x", "m", 10, 1, provider="deepseek")
+        assert out.get("success") is True, out
+        assert out.get("task_id") == task_id, (
+            f"work_one_task must report the claimed task id, got {out.get('task_id')!r}"
+        )
+
+    def test_failed_task_reports_its_id(self, tmp_path, monkeypatch):
+        from ingest import parallel_runner as pr
+        from ingest import worker
+
+        db, task_id = self._queue_with_one_pending_task(tmp_path)
+        monkeypatch.setattr(pr, "DB_PATH", db)
+        monkeypatch.setattr(worker, "call_llm", self._failure_result)
+        monkeypatch.setattr("ingest.error_logger.log_failure", lambda **kw: None)
+
+        out = pr.work_one_task("http://x", "m", 10, 1, provider="deepseek")
+        assert out.get("success") is False, out
+        assert out.get("task_id") == task_id, (
+            f"failed task must report its id, got {out.get('task_id')!r}"
+        )

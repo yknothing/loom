@@ -456,6 +456,14 @@ def repair_json_quotes(raw: str) -> str:
     return "".join(out)
 
 
+# An HTTP-successful reply can still be unusable (malformed JSON, or a payload
+# violating hard quality gates). Those are stochastic model slips, not content
+# failures, so we re-issue the request this many times in total before giving
+# up. Transport errors (429/5xx/network) are retried inside _single_llm_call and
+# are NOT retried again here. 2026-12-02: a single bad-JSON reply on task
+# 1044141 was classified PERMANENT and threw the article away.
+PARSE_ATTEMPTS = 2
+
 def _parse_json_content(content: str):
     """Parse JSON from LLM content string. Returns (parsed_dict, None) or (None, error_str).
 
@@ -982,73 +990,91 @@ def call_llm(
     # ============================================================
     if not two_stage:
         user_prompt = build_article_prompt(meta, body)
-        raw_result = _single_llm_call(
-            user_prompt=user_prompt,
-            system_prompt=SYSTEM_PROMPT,
-            base_url=effective_base_url,
-            model=effective_model,
-            max_tokens=max_out_tokens,
-            api_format=api_format,
-            auth_header=auth_header,
-            api_key=api_key,
-            max_retries=max_retries,
-            timeout=timeout,
-            opener=opener,
-            use_cache=use_cache,
-        )
+        total_inp = 0
+        total_out = 0
+        total_cache_creation = 0
+        total_cache_read = 0
+        total_latency = 0
+        error_log = []
 
-        if not raw_result["success"]:
-            raw_result["result"] = None
-            return raw_result
+        for parse_attempt in range(1, PARSE_ATTEMPTS + 1):
+            raw_result = _single_llm_call(
+                user_prompt=user_prompt,
+                system_prompt=SYSTEM_PROMPT,
+                base_url=effective_base_url,
+                model=effective_model,
+                max_tokens=max_out_tokens,
+                api_format=api_format,
+                auth_header=auth_header,
+                api_key=api_key,
+                max_retries=max_retries,
+                timeout=timeout,
+                opener=opener,
+                use_cache=use_cache,
+            )
 
-        content = raw_result["content"]
-        inp = raw_result["input_tokens"]
-        out = raw_result["output_tokens"]
-        latency_ms = raw_result["latency_ms"]
-        error_log = raw_result["error_log"]
-        cache_creation = raw_result.get("cache_creation_input_tokens", 0)
-        cache_read = raw_result.get("cached_input_tokens", 0)
+            if not raw_result["success"]:
+                # Transport-level failure: _single_llm_call already retried.
+                raw_result["result"] = None
+                raw_result["input_tokens"] += total_inp
+                raw_result["output_tokens"] += total_out
+                if error_log:
+                    raw_result["error_log"] = error_log + raw_result.get("error_log", [])
+                return raw_result
 
-        parsed, json_err = _parse_json_content(content)
-        if json_err:
-            error_log.append({"attempt": 1, "phase": "json_parse",
-                              "error_type": "JSONDecodeError",
-                              "message": json_err,
-                              "latency_ms": latency_ms, "tokens": f"{inp}+{out}"})
-            return {
-                "success": False, "error": json_err,
-                "input_tokens": inp, "output_tokens": out,
-                "cache_creation_input_tokens": cache_creation,
-                "cached_input_tokens": cache_read,
-                "raw_response": content[:500],
-                "latency_ms": latency_ms, "error_log": error_log,
-            }
+            content = raw_result["content"]
+            inp = raw_result["input_tokens"]
+            out = raw_result["output_tokens"]
+            total_inp += inp
+            total_out += out
+            total_latency += raw_result["latency_ms"]
+            total_cache_creation += raw_result.get("cache_creation_input_tokens", 0)
+            total_cache_read += raw_result.get("cached_input_tokens", 0)
+            error_log.extend(raw_result.get("error_log", []))
 
-        is_valid, validation_msg = validate_result(parsed)
-        if not is_valid:
-            error_log.append({"attempt": 1, "phase": "validation",
-                              "error_type": "ValidationError",
-                              "message": validation_msg,
-                              "latency_ms": latency_ms, "tokens": f"{inp}+{out}"})
-            return {
-                "success": False, "error": f"validation: {validation_msg}",
-                "input_tokens": inp, "output_tokens": out,
-                "cache_creation_input_tokens": cache_creation,
-                "cached_input_tokens": cache_read,
-                "raw_response": content[:500],
-                "latency_ms": latency_ms, "error_log": error_log,
-            }
+            parsed, json_err = _parse_json_content(content)
+            failure = None
+            if json_err:
+                failure = ("json_parse", "JSONDecodeError", json_err)
+            else:
+                is_valid, validation_msg = validate_result(parsed)
+                if not is_valid:
+                    failure = ("validation", "ValidationError", validation_msg)
 
-        parsed["_filepath"] = filepath
-        parsed["_raw_response"] = content
-        return {
-            "success": True, "result": parsed,
-            "input_tokens": inp, "output_tokens": out,
-            "cache_creation_input_tokens": cache_creation,
-            "cached_input_tokens": cache_read,
-            "raw_response": content, "latency_ms": latency_ms,
-            "error_log": error_log, "stage": "single",
-        }
+            if failure is None:
+                parsed["_filepath"] = filepath
+                parsed["_raw_response"] = content
+                return {
+                    "success": True, "result": parsed,
+                    "input_tokens": total_inp, "output_tokens": total_out,
+                    "cache_creation_input_tokens": total_cache_creation,
+                    "cached_input_tokens": total_cache_read,
+                    "raw_response": content, "latency_ms": total_latency,
+                    "error_log": error_log, "stage": "single",
+                }
+
+            phase, err_type, message = failure
+            error_log.append({"attempt": parse_attempt, "phase": phase,
+                              "error_type": err_type, "message": message,
+                              "latency_ms": raw_result["latency_ms"],
+                              "tokens": f"{inp}+{out}"})
+            if parse_attempt < PARSE_ATTEMPTS:
+                # Stochastic formatting slip: re-issue the request once more.
+                _log_event("llm_reply_retry", level="WARNING",
+                           phase=phase, attempt=parse_attempt,
+                           detail=message[:120])
+            else:
+                return {
+                    "success": False,
+                    "error": (message if phase == "json_parse"
+                              else f"validation: {message}"),
+                    "input_tokens": total_inp, "output_tokens": total_out,
+                    "cache_creation_input_tokens": total_cache_creation,
+                    "cached_input_tokens": total_cache_read,
+                    "raw_response": content[:500],
+                    "latency_ms": total_latency, "error_log": error_log,
+                    "attempts": parse_attempt,
+                }
 
     # ============================================================
     # Two-stage mode

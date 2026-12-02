@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS ingest_tasks (
     output_tokens INTEGER DEFAULT 0,
     result_hash TEXT,
     stage TEXT DEFAULT 'single',
-    content_hash TEXT
+    content_hash TEXT,
+    error_type TEXT,
+    dlq_round INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ingest_results (
@@ -149,6 +151,12 @@ class TaskQueue:
         migrations = [
             ("ingest_tasks", "stage", "TEXT DEFAULT 'single'"),
             ("ingest_tasks", "content_hash", "TEXT"),
+            # fail_task writes error_type (error classification) and retry_dlq
+            # reads dlq_round. A DB created before these were added to
+            # DB_SCHEMA could not record ANY failure: sqlite raised
+            # "no such column: error_type" and the task stayed 'running'.
+            ("ingest_tasks", "error_type", "TEXT"),
+            ("ingest_tasks", "dlq_round", "INTEGER DEFAULT 0"),
             ("ingest_results", "merge_action", "TEXT"),
             ("ingest_results", "segment_count", "INTEGER DEFAULT 1"),
             ("ingest_results", "segments_json", "TEXT"),

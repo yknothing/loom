@@ -13,7 +13,9 @@ curation:
   # 旧硬编码 120s 导致所有 tier 超时→降级（2026-11-30）。
   timeout_seconds: 600
 providers:
-  default: zai
+  # 2026-12-02: zai 5h 配额耗尽（>限额将在 13:04 SGT 重置），夜间恢复批次切到
+  # deepseek；恢复后由 Bruce 决定是否回到 zai。fallback 保持 deepseek。
+  default: deepseek
   fallback: deepseek
   # Max 梯队（复杂任务：精选/评审）——顺序即优先顺位（Bruce 2026-09-09）
   max:

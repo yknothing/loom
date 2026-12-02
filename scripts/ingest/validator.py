@@ -4,7 +4,17 @@ validator.py — Quality validation for LLM ingest results
 """
 
 import json
+import logging
 from typing import Tuple
+
+logger = logging.getLogger(__name__)
+
+# Soft presentation limits. Exceeding them is an over-emission by the model,
+# not a content failure: trimming the surplus keeps the article intact, so we
+# normalize instead of dead-lettering a finished article (2026-12-02 incident).
+MAX_TAGS = 20
+MIN_TAGS = 2
+MAX_KEY_INSIGHTS = 10
 
 
 VALID_CATEGORIES = {"ai", "engineering", "business", "science", "culture",
@@ -12,11 +22,41 @@ VALID_CATEGORIES = {"ai", "engineering", "business", "science", "culture",
 VALID_SENTIMENTS = {"positive", "neutral", "negative", "critical"}
 
 
+def normalize_result(result: dict) -> list:
+    """Trim soft-limit over-emissions in place; return a list of human notes.
+
+    Only soft list-length caps are trimmed, and only downward from the cap:
+    under-emission (too few tags) stays a hard error because it signals a
+    broken prompt or model, not a cosmetic surplus.
+    """
+    notes = []
+    tags = result.get("tags")
+    if isinstance(tags, list) and len(tags) > MAX_TAGS:
+        notes.append(f"tags {len(tags)}->{MAX_TAGS}")
+        result["tags"] = tags[:MAX_TAGS]
+
+    insights = result.get("key_insights")
+    if isinstance(insights, list) and len(insights) > MAX_KEY_INSIGHTS:
+        notes.append(f"key_insights {len(insights)}->{MAX_KEY_INSIGHTS}")
+        result["key_insights"] = insights[:MAX_KEY_INSIGHTS]
+
+    if notes:
+        logger.warning(
+            "validation_normalized: %s (title=%r)",
+            "; ".join(notes), (result.get("title_zh") or result.get("title_en") or "")[:60],
+        )
+    return notes
+
+
 def validate_result(result: dict) -> Tuple[bool, str]:
     """
     Validate an LLM result. Returns (is_valid, error_message).
+
+    Soft-limit surpluses are normalized first (see normalize_result); every
+    other defect is still a hard failure.
     """
     errors = []
+    normalize_result(result)
 
     # Required fields
     required = {
@@ -54,18 +94,18 @@ def validate_result(result: dict) -> Tuple[bool, str]:
     # Tags count
     tags = result.get("tags", [])
     if isinstance(tags, list):
-        if len(tags) < 2:
-            errors.append(f"too few tags: {len(tags)} (min 2)")
-        elif len(tags) > 20:
-            errors.append(f"too many tags: {len(tags)} (max 20)")
+        if len(tags) < MIN_TAGS:
+            errors.append(f"too few tags: {len(tags)} (min {MIN_TAGS})")
+        elif len(tags) > MAX_TAGS:
+            errors.append(f"too many tags: {len(tags)} (max {MAX_TAGS})")
 
     # Key insights count
     insights = result.get("key_insights", [])
     if isinstance(insights, list):
         if len(insights) < 1:
             errors.append("at least 1 key_insight required")
-        elif len(insights) > 10:
-            errors.append(f"too many key_insights: {len(insights)} (max 10)")
+        elif len(insights) > MAX_KEY_INSIGHTS:
+            errors.append(f"too many key_insights: {len(insights)} (max {MAX_KEY_INSIGHTS})")
 
     # Quality score range
     score = result.get("quality_score", 0)

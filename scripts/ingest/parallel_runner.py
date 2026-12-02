@@ -105,6 +105,7 @@ def work_one_task(
             title = result["result"].get("title_en", Path(filepath).stem)[:60]
             return {
                 "claimed": True, "success": True,
+                "task_id": task["id"],
                 "title": title,
                 "latency": result["latency_ms"],
                 "tokens": f"{result['input_tokens']}+{result['output_tokens']}",
@@ -119,6 +120,7 @@ def work_one_task(
             )
             return {
                 "claimed": True, "success": False,
+                "task_id": task["id"],
                 "title": Path(filepath).name[:60],
                 "error": result["error"][:120],
                 "error_log": result.get("error_log", []),
