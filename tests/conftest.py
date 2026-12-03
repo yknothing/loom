@@ -91,3 +91,42 @@ def sample_wiki_pages(tmp_wiki):
         lines.append(data["body"])
         path.write_text("\n".join(lines))
     return pages
+
+
+# ── Production-path isolation (autouse, applies to every test) ──────────
+# Incident class 2026-12-03: notify went ready (real bot token in config) and a
+# test exercising run_pipeline sent a REAL Telegram message to the owner's chat;
+# test runs also polluted the production logs dir (stub e2e artifacts, pipeline
+# logs) and rewrote digest-state.json via the inline-digest subprocess, which
+# reads real config no matter what the test monkeypatches.
+#
+# Therefore every test gets:
+#   1. env LOOM_LOG_DIR / LOOM_DATA_DIR → scratch dirs. Subprocess children
+#      (inline digest script, notify, CLI) inherit them, so config-driven paths
+#      resolve inside tmp even there. Production never sets these env vars.
+#   2. pipeline_runner LOG_DIR / PIPELINE_LOG → scratch (in-process writers;
+#      per-test fixtures may override further).
+#   3. urllib.request.urlopen forbidden. Tests that need HTTP stub it inside
+#      their own context (inner patch wins); anything else fails loudly here
+#      instead of reaching production.
+
+@pytest.fixture(autouse=True)
+def _isolate_production_paths(tmp_path, monkeypatch):
+    scratch = tmp_path / "prod-scratch"
+    (scratch / "logs").mkdir(parents=True)
+    (scratch / "data").mkdir()
+    monkeypatch.setenv("LOOM_LOG_DIR", str(scratch / "logs"))
+    monkeypatch.setenv("LOOM_DATA_DIR", str(scratch / "data"))
+    try:
+        import pipeline_runner as pr
+    except Exception:
+        pr = None
+    if pr is not None:
+        monkeypatch.setattr(pr, "LOG_DIR", scratch / "logs", raising=False)
+        monkeypatch.setattr(pr, "PIPELINE_LOG", scratch / "logs" / "pipeline.log", raising=False)
+    import urllib.request as _ur
+
+    def _forbidden(req, *args, **kwargs):
+        raise AssertionError("test attempted a real network call (urlopen); stub it inside the test")
+
+    monkeypatch.setattr(_ur, "urlopen", _forbidden)

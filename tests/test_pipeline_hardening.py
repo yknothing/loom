@@ -60,6 +60,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(pr, "DAEMON_PID_FILE", tmp_path / "daemon.pid")
     monkeypatch.setattr(pr, "LOG_DIR", tmp_path)
     monkeypatch.setattr(pr, "PIPELINE_LOG", tmp_path / "pipeline.log")
+    monkeypatch.setenv("LOOM_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(pr, "_advance_digest_state", lambda reason="": None)
     monkeypatch.setattr(pr, "_reset_stale_pipeline_state", lambda: None)
     monkeypatch.setattr(pr, "_write_pid", lambda: None)
     monkeypatch.setattr(pr, "_remove_pid", lambda: None)

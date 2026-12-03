@@ -70,7 +70,10 @@ def wiki_dir() -> Path:
 
 
 def data_dir() -> Path:
-    p = _get("data.data_dir")
+    # LOOM_DATA_DIR: test-only override (same convention as LOOM_RUNNER_LOCK).
+    # Env (not just monkeypatch) so subprocess children - inline digest script,
+    # notify, CLI runs - resolve scratch paths too and never write production.
+    p = os.environ.get("LOOM_DATA_DIR") or _get("data.data_dir")
     return Path(p) if p else LOOM_ROOT / "data"
 
 
@@ -95,7 +98,8 @@ def runner_lock_path() -> Path:
 
 
 def log_dir() -> Path:
-    p = _get("log_dir")
+    # LOOM_LOG_DIR: test-only override (see data_dir).
+    p = os.environ.get("LOOM_LOG_DIR") or _get("log_dir")
     return Path(p) if p else LOOM_ROOT / "logs"
 
 

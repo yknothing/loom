@@ -123,7 +123,15 @@ def _load_config() -> dict:
 
 
 def _resolve_log_dir() -> Path:
-    """Return the log directory from config, falling back to ``log_dir``."""
+    """Return the log directory from config, falling back to ``log_dir``.
+
+    LOOM_LOG_DIR overrides everything (same convention as LOOM_RUNNER_LOCK /
+    LOOM_DB_OVERRIDE): tests set it so structured events never land in the
+    production logs directory. Production ignores it.
+    """
+    env = os.environ.get("LOOM_LOG_DIR")
+    if env:
+        return Path(env)
     cfg = _load_config()
     # top-level log_dir (existing key in loom.yml)
     ld = cfg.get("log_dir")

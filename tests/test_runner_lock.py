@@ -121,6 +121,8 @@ def _pipeline_env(lock, monkeypatch):
     monkeypatch.setattr(pr, "DAEMON_PID_FILE", d / "daemon.pid")
     monkeypatch.setattr(pr, "LOG_DIR", d)
     monkeypatch.setattr(pr, "PIPELINE_LOG", d / "pipeline.log")
+    monkeypatch.setenv("LOOM_LOG_DIR", str(d))
+    monkeypatch.setattr(pr, "_advance_digest_state", lambda reason="": None)
     monkeypatch.setattr(pr, "_apply_no_proxy_hosts", lambda h: None)
     monkeypatch.setattr(pr, "_load_network_config", lambda: {})
     monkeypatch.setattr(pr, "_shutdown_requested", False)

@@ -22,9 +22,14 @@ from timezone import TZ
 class TestStateMarkerResilience:
     """State marker must advance on skip/fail to prevent stale content cascade."""
 
-    def test_advance_digest_state_calls_save(self):
+    def test_advance_digest_state_calls_save(self, tmp_path, monkeypatch):
         """_advance_digest_state should call save_digest_state with current UTC."""
         import pipeline_runner as pr
+
+        # _log writes PIPELINE_LOG; keep it out of the real logs dir.
+        monkeypatch.setattr(pr, "LOG_DIR", tmp_path)
+        monkeypatch.setattr(pr, "PIPELINE_LOG", tmp_path / "pipeline.log")
+        monkeypatch.setenv("LOOM_LOG_DIR", str(tmp_path))
 
         with patch('subprocess.run') as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
@@ -36,18 +41,26 @@ class TestStateMarkerResilience:
                 f"Expected save_digest_state in subprocess call, got: {call_args}"
             )
 
-    def test_advance_digest_state_logs_on_success(self):
+    def test_advance_digest_state_logs_on_success(self, tmp_path, monkeypatch):
         """_advance_digest_state should log success message."""
         import pipeline_runner as pr
+
+        monkeypatch.setattr(pr, "LOG_DIR", tmp_path)
+        monkeypatch.setattr(pr, "PIPELINE_LOG", tmp_path / "pipeline.log")
+        monkeypatch.setenv("LOOM_LOG_DIR", str(tmp_path))
 
         with patch('subprocess.run') as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
             # Should not raise — just logs
             pr._advance_digest_state("test-reason")
 
-    def test_advance_digest_state_handles_failure(self):
+    def test_advance_digest_state_handles_failure(self, tmp_path, monkeypatch):
         """_advance_digest_state should not crash if subprocess fails."""
         import pipeline_runner as pr
+
+        monkeypatch.setattr(pr, "LOG_DIR", tmp_path)
+        monkeypatch.setattr(pr, "PIPELINE_LOG", tmp_path / "pipeline.log")
+        monkeypatch.setenv("LOOM_LOG_DIR", str(tmp_path))
 
         with patch('subprocess.run', side_effect=Exception("subprocess failed")):
             # Should not raise
