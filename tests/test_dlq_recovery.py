@@ -151,6 +151,9 @@ def fake_cron(tmp_path, monkeypatch):
         'if [ "$1" = "-l" ]; then cat "$CRON_STORE"; exit 0; fi\n'
         'if [ "$#" -eq 0 ] || [ "$1" = "-" ]; then cat > "$CRON_STORE"; exit 0; fi\n'
         'cp "$1" "$CRON_STORE"\n'
+        # Record every write so a test can prove a rerun did NOT rewrite the crontab.
+        '[ -n "${CRON_WRITE_LOG:-}" ] && echo write >> "$CRON_WRITE_LOG"\n'
+        'exit 0\n'
     )
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("CRON_STORE", str(store))
@@ -248,6 +251,26 @@ def test_dlq_and_guard_lines_coexist(fake_cron, installer):
     assert len(_lines(fake_cron, GUARD_TAG)) == 1
     assert installer().returncode == 0
     assert len(_lines(fake_cron, GUARD_TAG)) == 1, "re-running dlq installer must not drop the guard line"
+
+
+def test_second_deploy_run_is_a_true_no_op(fake_cron, installer, tmp_path, monkeypatch):
+    """With both managed lines installed, re-running EITHER installer must report
+    "no change" and must not write the crontab. Regression: each installer appends its
+    own line at the end, so a byte comparison swapped the two lines on every run and
+    rewrote the whole crontab (+ backup) on every deploy."""
+    writes = tmp_path / "cron.writes"
+    assert installer().returncode == 0
+    assert installer(GUARD_INSTALLER).returncode == 0
+    assert len(_lines(fake_cron, TAG)) == 1 and len(_lines(fake_cron, GUARD_TAG)) == 1
+    before = fake_cron.read_bytes()
+    monkeypatch.setenv("CRON_WRITE_LOG", str(writes))
+    r_dlq = installer()
+    r_guard = installer(GUARD_INSTALLER)
+    assert r_dlq.returncode == 0 and r_guard.returncode == 0, r_dlq.stderr + r_guard.stderr
+    assert "dlq: no change (already installed)" in r_dlq.stdout, r_dlq.stdout
+    assert "schedule-guard: no change (already installed)" in r_guard.stdout, r_guard.stdout
+    assert not writes.exists(), "an up-to-date crontab must not be rewritten"
+    assert fake_cron.read_bytes() == before
 
 
 # ── dlq-cron.sh runner guard ────────────────────────────────────

@@ -1,6 +1,6 @@
 # Deployment Plan — Cognitive Flywheel to Production
 
-Status: **draft** (2026-12-02, units 1–2 of goal 9e4b5447). Target state = the 7 points below.
+Status: **code complete** (2026-12-03, units 1–6 of goal 9e4b5447). Remaining production steps are owner-terminal only: the real `crontab` write via `bash scripts/deploy.sh` (sandbox setuid hang, unit 1) and the Telegram token (unit 3). Target state = the 7 points below.
 Every unit is a verifiable slice with a **Bar** (acceptance) and **verification commands**.
 A unit is done only when its commands pass from a plain terminal (R9: not "works in the agent shell").
 
@@ -155,10 +155,30 @@ Decisions:
 **Bar evidence** (2026-12-03): `pytest tests/test_e2e_push.py tests/test_smoke_e2e.py` → 16 + 10 passed (no digest / stub digest → no push + no sent file; digest vanishing at read time does not crash; pushed/degraded/disabled recorded; message shape; per-step fields incl. `bool` ok and `int` duration_ms; crash best-effort; failed digest not pushed; fetch failure; e2e writer DB-free; blocked e2e path leaves exit code unchanged; single-step leaves evidence; resume marks skipped; smoke mapping present→pass, absent→warn-not-fail, malformed→fail). **Full suite: 670 passed, 4 skipped** (base 628 / 4; +42). **`bash scripts/guard.sh` → 0 violations.**
 ⏳ **R9 production run still owed**: `log_dir/e2e-$(date +%Y%m%d).json` with `push.ok=true` can only appear after a cron-launched run *and* a real token. Until the token exists a real run will correctly show `push.ok=false, error=degraded`.
 
-### Unit 6 — One-shot deploy script + runbook
-Scope: `scripts/deploy.sh` = guard → pytest → `install-schedule-guard.sh` → `install-dlq.sh` (unit 2) → smoke → `--check` all; `docs/RUNBOOK.md` (recover from: no digest by SGT 12:00, runner stuck, proxy mass failure, DLQ > 300, disk/heat) distilled from the three workshop-skills; retire `setup-cron.sh` and fix `SCHEDULING.md`.
-**Bar**: on a clean checkout `bash scripts/deploy.sh` exits 0 and every `--check` passes; RUNBOOK has a tested command for each of the 5 failure modes (each command actually run once, output pasted in the PR).
-**Verify**: `bash scripts/deploy.sh; echo $?`.
+### Unit 6 — One-shot deploy script + runbook — ✅ **code complete** / ⛔ real crontab + deploy final run left to Bruce's terminal (2026-12-03)
+Scope: `scripts/deploy.sh` (new), `docs/RUNBOOK.md` (new), `docs/SCHEDULING.md` (rewritten), `scripts/setup-cron.sh` (retired), `tests/test_deploy.py` (new), plus three base bugs found on the way (below).
+
+Decisions:
+- `deploy.sh` = guard → pytest → `install-schedule-guard.sh` → `install-dlq.sh` → smoke-test → `--check` aggregate. `set -euo pipefail`; every step prints `▶ [n] name`, its command, and `✓ ok` or `✗ STEP FAILED … later steps were not run`. Exit code = the failing step's.
+- The `--check` step is an **aggregate, not fail-fast**: all five checks run, then `DEPLOY INCOMPLETE — N --check(s) failed` → exit 1. `notify --check` is **advisory** (unit 3's token is still blank; a missing alert channel is an owner decision, not a deploy defect).
+- `DEPLOY_SKIP_CRONTAB=1` (sandbox/testing only; production default runs the installers) skips steps 3–4 and prints the banner `crontab 未安装，生产须在真实终端重跑` at start, on failure and at the end. Only the literal `1` skips; `true`/`yes`/`0` are production mode. `DEPLOY_*_CMD` overrides exist so the behaviour tests can swap the long steps; caller's PATH is kept first so they resolve.
+- **Base bug 1 (fixed, `lib_cron_install.sh`)**: the installers compared the rebuilt crontab *byte-wise*. Each installer strips its own line and appends it at the end, so with both managed lines present every run swapped their order → every deploy **rewrote the whole crontab and wrote a backup** while still ending in the same state. "Idempotent" was only ever tested by line count. Now "no change" = same *set* of lines (cron ignores order). Regression test proves the old code reported `dlq: installed` on a no-op run.
+- **Base bug 2 (fixed, `smoke-test.sh`)**: unit 5's E2E check read `$JSONL_DIR` 150 lines before it was defined → `unbound variable`, exit 1 at "── E2E Evidence ──". `JSONL_DIR` is now defined once up front via `loom_cfg`.
+- **Base bug 3 (fixed, `smoke-test.sh`)**: `fail "Today's digest missing"` fired from SGT 00:00, so every smoke/deploy run between midnight and the morning run exited 1 — right before the guard's own 09–11 recovery window. Now a missing digest is a **warning** before `smoke.digest_due_hour_sgt` (new config key, default 12, in `loom.yml` + `loom.example.yml`) and a failure at/after it. Non-numeric value → fail closed. Caught live: the first real `deploy.sh` run crossed SGT midnight and failed exactly this way.
+- RUNBOOK: 5 sections (no digest by SGT 12:00 · runner stuck · proxy mass failure · DLQ > 300 · disk/heat), each 症状 → 诊断 → 处置 → 验证. Every read-only diagnostic was run and its real output pasted; every state-changing command is marked **【生产执行】** with the dry-run variant's real output next to it (R9: nothing is presented as run that was not).
+- `setup-cron.sh` removed via `git rm`; references in `ARCHITECTURE.md` / `REQUIREMENTS.md` point at `deploy.sh` (historical `docs/plans/*` and `HANDOFF-*` left as written).
+- `SCHEDULING.md` rewritten from the verified present state: OpenClaw cron is primary (two live jobs `0 8` / `0 20` Asia/Singapore, isolated, announce→telegram — from `openclaw cron list`), the two `managed-loom-*` crontab lines are the safety net, with a table of which installer owns which line, the merge/idempotency semantics, and the `--check` commands.
+
+**Bar evidence** (2026-12-03): `pytest tests -q --timeout=90` → **703 passed, 4 skipped** (base 670/4; +33 = deploy 22, smoke digest-window 9, cron no-op regression 2); `bash scripts/guard.sh` → 0 violations; `tests/test_deploy.py` → 22 passed (step order, fail-fast at guard/pytest/cron/smoke with later steps proven not to run, idempotent rerun → `no change`, merge keeps unrelated lines verbatim, skip banner at start+end+on-failure, only `1` skips, `--check` aggregate runs every check and exits 1, notify advisory); `bash scripts/deploy.sh` with `DEPLOY_SKIP_CRONTAB=1` (real guard, real smoke, real `--check`s) → exit 0 with the banner.
+
+⛔ **Left for Bruce's terminal — real crontab / deploy final run** (setuid `crontab` write hangs in the agent sandbox; not worked around, not retried):
+```bash
+cd /Users/th/GitHub/loom && bash scripts/deploy.sh; echo $?        # expect 0, two "installed" lines, then "DEPLOY OK WITH WARNINGS" (notify has no token yet)
+bash scripts/deploy.sh                                          # expect "no change (already installed)" twice
+crontab -l | grep -c managed-loom                              # expect 2
+bash scripts/install-schedule-guard.sh --check; bash scripts/install-dlq.sh --check   # both exit 0
+```
+Then, separately (unit 3): fill `alerts.telegram_bot_token` + `alerts.chat_id` so `notify --check` reports `ready`.
 
 ## Order & dependencies
 1 → 2 (same installer) → 4 (done: no external dependency) → 3 (guard calls notify; needs owner's bot token) → 5 → 6. Units 2 and 3 are independent of each other; 4 must precede 5 so e2e evidence is produced under the unified lock.

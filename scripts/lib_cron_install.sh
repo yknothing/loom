@@ -64,7 +64,13 @@ cron_install_merge() {
         exit 1
     fi
 
-    if [ "$current" = "$(cat "$tmp")" ] || { [ -z "$current" ] && [ ! -s "$tmp" ]; }; then
+    # "No change" = the same SET of lines. Not byte equality: each installer strips
+    # its own line and appends it at the end, so with two managed lines (schedule-guard,
+    # dlq) a byte comparison made every run swap their order and rewrite the whole
+    # crontab + backup. cron does not care about line order, so compare sorted sets.
+    if [ -z "$current" ] && [ ! -s "$tmp" ]; then
+        echo "$CRON_NAME: no change (already $action)"
+    elif [ -n "$current" ] && [ "$(printf '%s\n' "$current" | LC_ALL=C sort)" = "$(LC_ALL=C sort "$tmp")" ]; then
         echo "$CRON_NAME: no change (already $action)"
     else
         printf '%s\n' "$current" > "$LOG_DIR/crontab.backup.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true

@@ -105,9 +105,9 @@ Cognitive Flywheel 是一个自我生长的个人知识管理系统，灵感来�
 **描述**: 通过 cron 每日自动执行 pipeline。
 
 **验收标准**:
-- 脚本: `scripts/setup-cron.sh`
-- 默认每天 06:00 执行
-- 自动检测并替换已有 cron 条目
+- 脚本: `scripts/deploy.sh`（安装 `managed-loom-schedule-guard` / `managed-loom-dlq`；`setup-cron.sh` 已退役）
+- 主触发为 OpenClaw cron（08:00/20:00 SGT），system crontab 仅作守护与 DLQ 恢复
+- 安装器合并、不覆盖无关行，重跑 no change
 - 日志输出到 `logs/cron.log`
 
 ### REQ-8: Seed 数据（初始 Wiki 页面）

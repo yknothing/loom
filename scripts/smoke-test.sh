@@ -30,6 +30,11 @@ if __import__('pathlib').Path(p).exists():
     print(d.get('data', {}).get('wiki_dir', ''))
 " 2>/dev/null)
 
+# log_dir, used by both the E2E evidence check (#3b) and the log audit (#7).
+# Defined once, up front: #3b runs before #7 and used to crash here with
+# "JSONL_DIR: unbound variable" under set -u.
+JSONL_DIR=$(loom_cfg log_dir "/Users/th/GitHub/TechLoom/logs")
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
@@ -114,6 +119,13 @@ echo ""
 echo "── Digest ──"
 TODAY=$(date +%Y-%m-%d)
 DIGEST_FILE="$WIKI_DIR/daily/$TODAY.md"
+# The morning digest is produced in the SGT 09-11 window (schedule-guard.sh). Before it is
+# due, "today's digest" legitimately does not exist yet, so its absence is a warning, not a
+# failure — otherwise every smoke/deploy run between SGT 00:00 and the morning run exited 1.
+# Threshold from config (R1): smoke.digest_due_hour_sgt. Empty/invalid → 0 (fail closed).
+DIGEST_DUE_HOUR=$(loom_cfg smoke.digest_due_hour_sgt 12)
+case "$DIGEST_DUE_HOUR" in ''|*[!0-9]*) DIGEST_DUE_HOUR=0 ;; esac
+SGT_HOUR_NOW=$((10#$(TZ=Asia/Singapore date +%H)))
 if [ -f "$DIGEST_FILE" ]; then
     SIZE=$(wc -c < "$DIGEST_FILE" | tr -d ' ')
     if [ "$SIZE" -gt 500 ]; then
@@ -167,7 +179,11 @@ if [ -f "$DIGEST_FILE" ]; then
         warn "Source diversity: too few articles to assess ($SOURCE_COUNT)"
     fi
 else
-    fail "Today's digest missing: $DIGEST_FILE"
+    if [ "$SGT_HOUR_NOW" -lt "$DIGEST_DUE_HOUR" ] && [ "$DIGEST_DUE_HOUR" -gt 0 ]; then
+        warn "Today's digest not due yet (SGT ${SGT_HOUR_NOW}:00 < $DIGEST_DUE_HOUR:00): $DIGEST_FILE"
+    else
+        fail "Today's digest missing: $DIGEST_FILE"
+    fi
 fi
 
 # ── Semantic check 3: Freshness — no articles older than 14 days ──
@@ -461,12 +477,6 @@ echo ""
 
 # 7. Structured log health (JSONL audit trail)
 echo "── Log Audit ──"
-JSONL_DIR=$(loom_py -c "
-import yaml
-p = '$LOOM_ROOT/config/loom.yml'
-d = yaml.safe_load(open(p))
-print(d.get('log_dir', '/Users/th/GitHub/TechLoom/logs'))
-" 2>/dev/null || echo "/Users/th/GitHub/TechLoom/logs")
 TODAY_JSONL="$JSONL_DIR/pipeline-$(date '+%Y%m%d').jsonl"
 if [ -f "$TODAY_JSONL" ]; then
     LINE_COUNT=$(wc -l < "$TODAY_JSONL" | tr -d ' ')

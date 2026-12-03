@@ -82,6 +82,12 @@ dlq:
   cron: "23 */6 * * *"
   max_tasks: 0
 
+# ── smoke-test.sh thresholds (scripts/smoke-test.sh) ──
+# digest_due_hour_sgt: before this SGT hour, a missing "today's digest" is a WARNING (the
+# morning run has not happened yet); at/after it, a missing digest is a FAILURE.
+smoke:
+  digest_due_hour_sgt: 12
+
 # ── Alerts & digest push over Telegram (scripts/notify.py) ──
 # enabled=false → notify skips with an explicit log line (exit 3).
 # enabled=true with blank token/chat_id → visible ⚠️ degradation banner (exit 4), nothing sent.

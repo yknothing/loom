@@ -89,8 +89,8 @@
     │  → Git commit & push            │
     └──────────────────────────────────┘
            │
-     cron (06:00 daily)
-     setup-cron.sh
+     schedule-guard.sh (hourly, crontab)
+     scripts/deploy.sh
 ```
 
 ## 目录结构
@@ -123,7 +123,8 @@ cognitive-flywheel/
 │   ├── wiki-lint.py       # 健康检查
 │   ├── daily-digest.py    # Digest 生成
 │   ├── daily-pipeline.sh  # 每日完整流程
-│   ├── setup-cron.sh      # Cron 配置
+│   ├── deploy.sh          # 一键部署 (guard→pytest→cron 安装→smoke→--check)
+│   ├── schedule-guard.sh  # 每小时调度守护 (crontab managed-loom-schedule-guard)
 │   └── requirements.txt   # Python 依赖
 ├── logs/                  # Pipeline 日志 (gitignored)
 └── docs/                  # 项目文档
@@ -196,9 +197,9 @@ cognitive-flywheel/
 
 5 步串联: RSS 抓取 → Ingest → Digest → 周一 Lint → Git commit & push。每步独立容错。
 
-### scripts/setup-cron.sh — Cron 配置
+### scripts/deploy.sh — 一键部署
 
-注册 `daily-pipeline.sh` 到 crontab，每天 06:00 执行。
+guard → pytest → 安装 schedule-guard / DLQ 两条 crontab 行 → smoke-test → 全部 `--check`。失败即停，重跑 no change。见 docs/RUNBOOK.md 与 docs/SCHEDULING.md。（`setup-cron.sh` 已退役。）
 
 ## 新增组件
 

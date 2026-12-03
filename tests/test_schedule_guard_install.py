@@ -40,6 +40,9 @@ def fake_cron(tmp_path, monkeypatch):
         'if [ "$1" = "-l" ]; then cat "$CRON_STORE"; exit 0; fi\n'
         'if [ "$#" -eq 0 ] || [ "$1" = "-" ]; then cat > "$CRON_STORE"; exit 0; fi\n'
         'cp "$1" "$CRON_STORE"\n'
+        # Record every write so a test can prove a rerun did NOT rewrite the crontab.
+        '[ -n "${CRON_WRITE_LOG:-}" ] && echo write >> "$CRON_WRITE_LOG"\n'
+        'exit 0\n'
     )
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("CRON_STORE", str(store))
@@ -54,13 +57,13 @@ def installer(tmp_path, monkeypatch, fake_cron):
     logs = tmp_path / "logs"
     logs.mkdir()
 
-    def _run(**cfg):
+    def _run(extra_env=None, **cfg):
         base = yaml.safe_load((LOOM_ROOT / "config" / "loom.example.yml").read_text())
         base["log_dir"] = str(logs)
         base.setdefault("schedule_guard", {}).update({"enabled": True, "cron": "17 * * * *"})
         base["schedule_guard"].update(cfg)
         conf.write_text(yaml.safe_dump(base))
-        env = dict(os.environ, LOOM_CONFIG_FILE=str(conf))
+        env = dict(os.environ, LOOM_CONFIG_FILE=str(conf), **(extra_env or {}))
         return subprocess.run(
             ["bash", str(INSTALLER)], capture_output=True, text=True,
             timeout=90, stdin=subprocess.DEVNULL, env=env,
@@ -83,6 +86,21 @@ def test_installer_merges_and_is_idempotent(fake_cron, installer):
         assert unrelated in lines, "unrelated crontab line must survive verbatim"
         assert len(_guard_lines(fake_cron)) == 1, "exactly one guard line after each run"
     assert len(lines) == 2
+
+
+def test_installer_rerun_reports_no_change_and_writes_nothing(fake_cron, installer, tmp_path):
+    """A second run on an up-to-date crontab is a true no-op: it says so, does not
+    write the crontab, and leaves no backup. (deploy.sh relies on this wording.)"""
+    writes = tmp_path / "cron.writes"
+    r = installer()
+    assert r.returncode == 0, r.stderr
+    assert "schedule-guard: installed" in r.stdout
+    before = fake_cron.read_bytes()
+    r2 = installer(extra_env={"CRON_WRITE_LOG": str(writes)})
+    assert r2.returncode == 0, r2.stderr
+    assert "schedule-guard: no change (already installed)" in r2.stdout, r2.stdout
+    assert fake_cron.read_bytes() == before
+    assert not writes.exists(), "an up-to-date crontab must not be rewritten"
 
 
 def test_installer_replaces_stale_guard_line(fake_cron, installer):
