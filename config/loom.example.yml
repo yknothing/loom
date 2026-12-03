@@ -45,6 +45,11 @@ providers:
 pipeline:
   # Timezone for scheduling (IANA format)
   timezone: Asia/Singapore
+  # Outer watchdog budget (minutes); also the stale-lock age threshold (Unit 4).
+  watchdog_minutes: 150
+  # Authoritative single-instance lock: line 1 = owner PID, line 2 = start time.
+  # A lock with a dead PID older than watchdog_minutes is auto-cleared (WARNING event).
+  lock_file: "/tmp/loom-smart-runner.lock"
   # Digest settings
   digest:
     top_n: 10

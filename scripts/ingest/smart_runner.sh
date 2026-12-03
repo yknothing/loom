@@ -21,26 +21,36 @@ LOOM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 . "$LOOM_ROOT/scripts/lib_config.sh"
 cd "$LOOM_ROOT"
 
-# ── Concurrency guard (PID lock) ─────────────────────────────
-# Prevent multiple smart_runner instances from competing for the same queue
-LOCK_FILE="/tmp/loom-smart-runner.lock"
-if [ -f "$LOCK_FILE" ]; then
-    OLD_PID=$(cat "$LOCK_FILE" 2>/dev/null)
-    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-        echo "⛔ Smart Runner already running (PID $OLD_PID). Exiting."
-        exit 0
-    fi
-    rm -f "$LOCK_FILE"
+# ── Concurrency guard — the authoritative lock (Unit 4) ────────
+# One lock file gates every ingest entrypoint (pipeline_runner, this script,
+# dlq-cron.sh). Path: config pipeline.lock_file via loom_runner_lock_path (R1).
+# Format: PID + start time. Stale policy (dead PID + older than
+# pipeline.watchdog_minutes → cleared, WARNING event) lives in runner_lock.py so
+# shell and Python cannot drift apart.
+LOCK_FILE="$(loom_runner_lock_path)"
+# LOOM_LOCK_OWNER_PID: set by pipeline_runner, which already holds the lock for
+# the whole run. The child is then *subordinate* — it runs under the parent's
+# ownership and must neither re-acquire nor release it (doing so would either be
+# refused by its own parent or steal the lock out from under it).
+if [ -n "${LOOM_LOCK_OWNER_PID:-}" ]; then
+    echo "🔒 Running under pipeline_runner's lock (owner PID $LOOM_LOCK_OWNER_PID)"
+else
+if ! loom_runner_lock acquire; then
+    OLD_PID="$(head -n1 "$LOCK_FILE" 2>/dev/null || true)"
+    echo "⛔ Smart Runner already running (PID ${OLD_PID:-?}). Exiting."
+    exit 0
 fi
-echo $$ > "$LOCK_FILE"
 CHILD=""
 # Forward SIGTERM/SIGINT to the python child so it never outlives this runner (RC3).
 # The EXIT trap still removes the lock file.
-trap 'rm -f "$LOCK_FILE"' EXIT
+trap 'loom_runner_lock release >/dev/null 2>&1 || rm -f "$LOCK_FILE"' EXIT
+fi
 trap '[ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null; wait "$CHILD" 2>/dev/null; exit 143' TERM
 
 # ── Config from loom.yml ─────────────────────────────────────
-DB="$(loom_cfg db_path "$LOOM_ROOT/data/task-queue.db")"
+# LOOM_DB_OVERRIDE lets tests point the runner at a scratch queue (prod ignores
+# it). Same name as every other script: one override, not one per entrypoint.
+DB="${LOOM_DB_OVERRIDE:-$(loom_cfg db_path "$LOOM_ROOT/data/task-queue.db")}"
 LOG="/tmp/ingest-smart.log"
 MAX_BATCH=200
 DELAY=5

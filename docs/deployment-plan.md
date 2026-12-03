@@ -95,10 +95,40 @@ Scope: `scripts/notify.py` reading `alerts.telegram_bot_token` / `alerts.telegra
 **Bar**: a forced-failure run (`LOOM_NOTIFY_TEST=1` path in tests only — no TEST_MODE in prod code) delivers a message; absence of config logs a WARNING and exits non-zero; tests assert the message body contains run_id + failing step.
 **Verify**: `uv run … python3 -m pytest tests -q -k notify`; manual: `python3 scripts/notify.py --message "unit3 probe"` → message arrives in Telegram.
 
-### Unit 4 — Single-instance lock unification + stale-lock policy
-Scope: one lock (`/tmp/loom-smart-runner.lock`) is authoritative; `pipeline_runner` checks it before fetch; lock records PID + start time; a lock older than `pipeline.watchdog_minutes` with a dead PID is auto-cleared and logged.
-**Bar**: starting a second runner while one is alive exits non-zero within 5s with "already running"; a stale lock (>150 min, dead PID) is cleared and the run proceeds; both are pytest-covered.
-**Verify**: `pytest -k lock`; `pipeline_runner.py --status` shows the live runner.
+### Unit 4 — Single-instance lock unification + stale-lock policy — **DONE** (2026-12-02)
+
+*Sequencing note: 3 was deferred because its delivery Bar needs a Telegram bot
+token decision from the owner; 4 has no external dependency, so 4 ran first.
+Unit 4 still precedes 5, which is the dependency that actually matters.*
+
+Decisions:
+- `scripts/runner_lock.py` is the one gate: `FREE | ALIVE | STALE | HELD_RECENT`.
+  Path from `pipeline.lock_file` (R1); `LOOM_RUNNER_LOCK` is a test-only override.
+  Format: line 1 PID, line 2 start epoch (legacy bare-PID locks still parse).
+- Stale policy: dead PID **and** older than `pipeline.watchdog_minutes` (150) →
+  cleared, structured `runner_lock_stale_cleared` WARNING (R10). A dead PID
+  younger than the budget is `HELD_RECENT` (owner may be mid-crash) and is not
+  cleared silently.
+- Ownership belongs to the *calling shell*, not the short-lived helper: the
+  shell wrappers pass `$$`, so a later `release` from another helper process is
+  recognised as the same owner. (Bug found by the shell test: `acquire` had
+  recorded the CLI's own PID, so `release` refused and left the lock behind.)
+- `smart_runner.sh` is a *subordinate* when `pipeline_runner` already holds the
+  lock (`LOOM_LOCK_OWNER_PID`): it neither re-acquires nor releases, which
+  removes the old "parent refuses its own child" race.
+- `PID_FILE`, `DAEMON_PID_FILE`, `ingest.pid` are demoted to monitoring files:
+  written after the lock, no gating power.
+- `_checkpoint()` no longer kills the pipeline when `pipeline_state` is missing
+  or unwritable: it creates the table on first use and logs a WARNING (R5/R10 —
+  losing the audit trail must not lose the run). Found by the stale-lock test.
+
+**Bar evidence**: `pytest tests/test_runner_lock.py` → 19 passed (second
+instance exits non-zero <5s with "already running"; stale lock cleared and run
+continues; live lock untouched; subordinate inherits without touching); full
+suite 628 passed, 4 skipped; `bash scripts/guard.sh` → 0 violations; manual
+`loom_runner_lock acquire/status/release` cycle leaves no file behind.
+
+**Verify**: `pytest tests/test_runner_lock.py -q`; `uv run … python3 scripts/pipeline_runner.py --status` shows `runner=alive(pid=…,age=…)` or `runner=free`.
 
 ### Unit 5 — Script-level push + e2e evidence artifact
 Scope: `pipeline_runner` step 6 `push` (sends digest via `notify.py`, falls back to writing `log_dir/digest-sent.json`). E2E writes `log_dir/e2e-<date>.json` with per-step status, counts, durations.
@@ -111,4 +141,4 @@ Scope: `scripts/deploy.sh` = guard → pytest → `install-schedule-guard.sh` �
 **Verify**: `bash scripts/deploy.sh; echo $?`.
 
 ## Order & dependencies
-1 → 2 (same installer) → 3 (guard calls notify) → 4 → 5 → 6. Units 2 and 3 are independent of each other; 4 must precede 5 so e2e evidence is produced under the unified lock.
+1 → 2 (same installer) → 4 (done: no external dependency) → 3 (guard calls notify; needs owner's bot token) → 5 → 6. Units 2 and 3 are independent of each other; 4 must precede 5 so e2e evidence is produced under the unified lock.

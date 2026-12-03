@@ -51,6 +51,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from ingest.config import db_path, data_dir, log_dir, raw_dir, wiki_dir
 from ingest.task_queue import TaskQueue
+import runner_lock
 
 DB_PATH = db_path()
 LOG_DIR = log_dir()
@@ -68,7 +69,26 @@ PIPELINE_LOG = LOG_DIR / f"pipeline-{RUN_ID}.log"
 # for the next run.
 MIN_ARTICLES_FOR_STATE_SAVE = 3
 
-SMART_RUNNER_LOCK = Path("/tmp/loom-smart-runner.lock")
+# Authoritative single-instance lock (Unit 4). Path from config (pipeline.lock_file)
+# via runner_lock.lock_path(); SMART_RUNNER_LOCK mirrors it for callers that
+# take an explicit path. PID_FILE / DAEMON_PID_FILE are monitoring files only:
+# written after the lock is acquired, never a gate.
+SMART_RUNNER_LOCK = runner_lock.lock_path()
+
+
+# ── The lock gate ─────────────────────────────────────────────
+
+def _acquire_runner_lock() -> bool:
+    """Take the authoritative lock before fetch. False = another runner is alive."""
+    return runner_lock.acquire(SMART_RUNNER_LOCK)
+
+
+def _release_runner_lock() -> None:
+    """Release the lock if we own it; never raises."""
+    try:
+        runner_lock.release(SMART_RUNNER_LOCK)
+    except Exception:
+        pass
 
 
 def _load_yaml_config() -> dict:
@@ -104,10 +124,10 @@ def _python_cmd() -> list:
     return shlex.split(str(cfg_get("pipeline.python_bin", "python3")))
 
 
-def _spawn(cmd: list, cwd=None, stdout=None, stderr=None):
+def _spawn(cmd: list, cwd=None, stdout=None, stderr=None, env=None):
     """Start a child in its own session so the whole tree can be killed as a group."""
     proc = subprocess.Popen(
-        cmd, cwd=cwd, stdout=stdout, stderr=stderr, text=True,
+        cmd, cwd=cwd, stdout=stdout, stderr=stderr, text=True, env=env,
         start_new_session=True,
     )
     _active_children.append(proc)
@@ -151,13 +171,13 @@ def _terminate_children(grace=_CHILD_TERM_GRACE_S):
     return True
 
 
-def _run_child(cmd, timeout, cwd=None):
+def _run_child(cmd, timeout, cwd=None, env=None):
     """subprocess.run replacement that kills the entire process group on timeout.
 
     Returns a CompletedProcess with .returncode/.stdout/.stderr.
     Raises subprocess.TimeoutExpired after the group has been killed.
     """
-    proc = _spawn(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = _spawn(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -341,20 +361,38 @@ def _reset_stale_pipeline_state():
         pass  # Table doesn't exist yet — harmless
 
 
+_pipeline_state_ready = False
+
+
 def _checkpoint(step: str, status: str = "completed", error: str = None,
                 metadata: dict = None):
-    """Record a pipeline step checkpoint."""
-    conn = sqlite3.connect(str(DB_PATH))
-    meta_json = json.dumps(metadata) if metadata else None
-    conn.execute("""
-        INSERT OR REPLACE INTO pipeline_state
-            (run_id, step, status, started_at, completed_at, error, metadata)
-        VALUES (?, ?, ?, datetime('now'),
-                CASE WHEN ? != 'running' THEN datetime('now') ELSE NULL END,
-                ?, ?)
-    """, (RUN_ID, step, status, status, error, meta_json))
-    conn.commit()
-    conn.close()
+    """Record a pipeline step checkpoint.
+
+    Telemetry must never kill a run (R5/R10): on a fresh DB the table is created
+    on first use, and any failure is logged as a WARNING instead of propagating.
+    A boss that loses its audit trail still delivers; a boss that dies because it
+    could not write the audit trail delivers nothing.
+    """
+    global _pipeline_state_ready
+    try:
+        if not _pipeline_state_ready:
+            _ensure_pipeline_state_table()
+            _pipeline_state_ready = True
+        conn = sqlite3.connect(str(DB_PATH))
+        try:
+            meta_json = json.dumps(metadata) if metadata else None
+            conn.execute("""
+                INSERT OR REPLACE INTO pipeline_state
+                    (run_id, step, status, started_at, completed_at, error, metadata)
+                VALUES (?, ?, ?, datetime('now'),
+                        CASE WHEN ? != 'running' THEN datetime('now') ELSE NULL END,
+                        ?, ?)
+            """, (RUN_ID, step, status, status, error, meta_json))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        _log(f"  ⚠️  checkpoint({step}={status}) skipped: {exc}")
 
 
 def _get_last_checkpoint() -> Optional[str]:
@@ -512,10 +550,14 @@ def step_ingest(pending: int) -> dict:
     error_msg = None
     external_runner = False
     try:
+        # We hold the authoritative lock for this run; smart_runner.sh is our
+        # subordinate and runs under that ownership (it must not re-acquire).
+        child_env = dict(os.environ, LOOM_LOCK_OWNER_PID=str(os.getpid()))
         result = _run_child(
             ["bash", str(smart_runner)],
             cwd=str(LOOM_ROOT),
             timeout=3600,  # 1 hour max
+            env=child_env,
         )
         for line in result.stdout.splitlines():
             _log(f"  {line}")
@@ -779,13 +821,13 @@ def _foreign_parallel_runner_alive() -> bool:
 
 
 def _smart_runner_alive() -> bool:
-    """True if a Smart Runner / parallel_runner is alive (lock PID + kill -0)."""
-    pid = None
-    try:
-        pid = int(SMART_RUNNER_LOCK.read_text().strip())
-    except (OSError, ValueError):
-        pid = None
-    if pid is not None and _pid_alive(pid):
+    """True if a Smart Runner / parallel_runner is alive.
+
+    Decided by the authoritative lock (PID liveness via kill -0); the host-wide
+    parallel_runner scan stays as a fallback for runners started without the
+    lock (the lock PID stays authoritative).
+    """
+    if runner_lock.classify(SMART_RUNNER_LOCK) == runner_lock.ALIVE:
         return True
     return _foreign_parallel_runner_alive()
 
@@ -812,15 +854,10 @@ def _reset_stuck_tasks():
 
 
 def _write_pid():
-    """Write PID file, refusing to start if another pipeline is running."""
-    if PID_FILE.exists():
-        try:
-            old_pid = int(PID_FILE.read_text().strip())
-            if old_pid != os.getpid() and _pid_alive(old_pid):
-                _log(f"⛔ Another pipeline is already running (PID {old_pid}). Refusing to start.")
-                sys.exit(0)
-        except (ValueError, ProcessLookupError):
-            pass  # Stale or invalid PID file
+    """Write the monitoring PID file. Subordinate to the authoritative lock:
+    the single-instance gate is the lock (checked in run_pipeline before this
+    is called); this file is for external monitoring only and never gates.
+    """
     PID_FILE.write_text(str(os.getpid()))
 
 
@@ -1029,6 +1066,16 @@ def _filter_compact(lines: list) -> list:
     return [l for l in lines if _TAG_RE.search(l)]
 
 
+def _runner_summary(summary: str, runner: dict) -> str:
+    """Append the authoritative-lock view to the status summary line."""
+    r = runner or {}
+    if r.get("alive"):
+        tag = "runner=alive(pid=%s,age=%ss)" % (r.get("pid"), r.get("age_seconds"))
+    else:
+        tag = "runner=%s" % r.get("state", "free")
+    return f"{summary} {tag}".strip()
+
+
 def _build_summary(steps: dict, state: str) -> str:
     """Build a one-line machine-friendly status summary.
 
@@ -1082,6 +1129,7 @@ def _status_json() -> str:
       log_tail: last 30 lines of daemon log (full)
       log_tail_compact: only [STEP:]/[DONE:]/[WARN:]/[ERROR:] tagged lines
       log_file: path to daemon log
+      runner: dict — view of the authoritative lock (alive, state, pid, age_seconds)
     """
     result = {
         "alive": False,
@@ -1095,11 +1143,17 @@ def _status_json() -> str:
         "log_file": str(DAEMON_LOG_FILE),
     }
 
+    # Authoritative view first: the lock, not the daemon pid file, says whether
+    # a runner is alive. A daemon whose pid file is gone but whose lock is live
+    # is still reported as alive here.
+    result["runner"] = runner_lock.status(SMART_RUNNER_LOCK)
+
     if not DAEMON_PID_FILE.exists():
         result["state"] = "not_found"
         # Check if there's a recently completed run in pipeline_state
         result["steps"] = _get_last_pipeline_state()
-        result["summary"] = _build_summary(result["steps"], "not_found")
+        result["summary"] = _runner_summary(_build_summary(result["steps"], "not_found"),
+                                           result["runner"])
         return json.dumps(result, indent=2)
 
     content = DAEMON_PID_FILE.read_text().strip().split("\n", 1)
@@ -1135,7 +1189,8 @@ def _status_json() -> str:
             result["state"] = "completed"
 
     # Build summary from step states
-    result["summary"] = _build_summary(steps, result["state"])
+    result["summary"] = _runner_summary(_build_summary(steps, result["state"]),
+                                       result["runner"])
 
     # Tail the log — filtered by run_id to avoid stale data from previous runs
     if DAEMON_LOG_FILE.exists():
@@ -1266,6 +1321,23 @@ def run_pipeline(resume: bool = False, single_step: str = None,
         _apply_no_proxy_hosts(_load_network_config().get("no_proxy_hosts", []))
     except Exception as exc:
         print(f"[network] WARN no_proxy merge failed: {exc}", flush=True)
+
+    # Single-instance gate (Unit 4): decided by the authoritative lock before
+    # fetch. A stale lock (dead PID + older than watchdog) was already cleared
+    # inside acquire(); what remains is a live owner or a too-recent dead one.
+    if not _acquire_runner_lock():
+        owner = runner_lock.read_lock(SMART_RUNNER_LOCK)
+        holder = owner.pid if owner else None
+        msg = (f"⛔ Pipeline already running (PID {holder}) — refusing to start. "
+               f"Use --status to see the live runner.")
+        print(msg, flush=True)
+        _log(msg)
+        try:
+            from ingest.pipeline_logger import log_event
+            log_event("pipeline_refused_lock", level="WARNING", run_id=RUN_ID, pid=holder)
+        except Exception:
+            pass
+        return 3
 
     _ensure_pipeline_state_table()
     _reset_stale_pipeline_state()
@@ -1430,6 +1502,7 @@ def run_pipeline(resume: bool = False, single_step: str = None,
         return 1
     finally:
         _remove_pid()
+        _release_runner_lock()
         _log(f"Done: {TZ.fmt_display()}")
         _log(f"Log: {PIPELINE_LOG}")
 
@@ -1493,7 +1566,10 @@ def main():
 
     # ── Daemon mode: fork and return immediately ──
     if args.daemon:
-        # Block if daemon already running (before fork)
+        # The authoritative lock is the gate (acquired inside run_pipeline in
+        # the grandchild). DAEMON_PID_FILE is subordinate: it is only consulted
+        # to give an early, cheap "already running" answer before forking, and
+        # only when its PID is actually alive (a dead PID file is cleaned up).
         if DAEMON_PID_FILE.exists():
             try:
                 old_pid = int(DAEMON_PID_FILE.read_text().strip().split("\n", 1)[0])

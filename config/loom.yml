@@ -95,6 +95,10 @@ pipeline:
   #   fetch 600s + ingest 3600s + digest 900s + sync/enqueue ≈ 90 min.
   # Cron prompt reads this value; never hardcode it there.
   watchdog_minutes: 150
+  # ── Authoritative single-instance lock (Unit 4). pipeline_runner, smart_runner.sh,
+  # dlq-cron.sh and lib_config.sh all read this one key. Line 1 = owner PID, line 2 = start
+  # time (epoch). A lock with a dead PID older than watchdog_minutes is auto-cleared.
+  lock_file: "/tmp/loom-smart-runner.lock"
   digest:
     top_n: 10
     min_quality: 0.4

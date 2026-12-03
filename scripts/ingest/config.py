@@ -4,6 +4,7 @@ All path resolution goes through this module.
 Reads config/loom.yml (local overrides) or falls back to config/loom.example.yml.
 """
 
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -81,6 +82,16 @@ def config_dir() -> Path:
 def db_path() -> Path:
     p = _get("db_path")
     return Path(p) if p else data_dir() / "task-queue.db"
+
+
+def runner_lock_path() -> Path:
+    """Authoritative single-instance lock (pipeline.lock_file).
+
+    LOOM_RUNNER_LOCK overrides it for tests / smoke probes only; production
+    reads the configured path (R1: one source of truth).
+    """
+    p = os.environ.get("LOOM_RUNNER_LOCK") or _get("pipeline.lock_file")
+    return Path(p) if p else Path("/tmp/loom-smart-runner.lock")
 
 
 def log_dir() -> Path:
