@@ -61,5 +61,12 @@ pipeline:
     min_cluster_size: 2
     min_tag_overlap: 2
 
+# ── System-cron schedule guard (scripts/install-schedule-guard.sh) ──
+# Safety net for when the OpenClaw cron session layer fails to run the pipeline.
+# cron: minute-shifted hourly; the guard itself only acts inside SGT 09-11 / 21-23.
+schedule_guard:
+  enabled: true
+  cron: "17 * * * *"
+
 # Optional: Obsidian vault sync
 # obsidian_vault: /Volumes/t7_shield/ObsidianVault/llmwiki

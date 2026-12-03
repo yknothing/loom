@@ -124,3 +124,10 @@ network:
     - api.deepseek.com
     - token.sensenova.cn
     - api.sensenova.cn
+
+# ── System-cron schedule guard (scripts/install-schedule-guard.sh) ──
+# Safety net for when the OpenClaw cron session layer fails to run the pipeline.
+# cron: minute-shifted hourly; the guard itself only acts inside SGT 09-11 / 21-23.
+schedule_guard:
+  enabled: true
+  cron: "17 * * * *"

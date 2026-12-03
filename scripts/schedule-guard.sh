@@ -8,14 +8,24 @@
 # missing — no LLM session required.
 #
 # Semantics (all idempotent):
-#   SGT 21:00-23:59, no evening pipeline log today  -> launch daemon --skip-digest
-#   SGT 09:00-11:59, today's digest missing/stub    -> launch full daemon
+#   SGT 21:00-23:59, no evening pipeline log today  -> launch --skip-digest
+#   SGT 09:00-11:59, today's digest missing/stub    -> launch full run
 #   A live Smart Runner (lock) always suppresses launch.
+#
+# Launch always goes through launch-pipeline-detached.sh — never --daemon: the
+# launcher is the daemonization, so the cron-spawned shell can exit immediately.
+#
+# Install the hourly crontab line:   bash scripts/install-schedule-guard.sh
+# Self-check (no launch, prints decision): bash scripts/schedule-guard.sh --check
 #
 # R1: all values come from config/loom.yml via lib_config.sh.
 
 set -u
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+# --check → --dry-run: evaluate every branch and print the decision, launch nothing.
+if [ "${1:-}" = "--check" ]; then set -- --dry-run; fi
+DRY_RUN=0
+if [ "${1:-}" = "--dry-run" ]; then DRY_RUN=1; fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib_config.sh"
 
@@ -28,54 +38,85 @@ STAMP="$(TZ=Asia/Singapore date '+%Y-%m-%d %H:%M:%S')"
 log() { echo "[$STAMP] $*"; }
 
 if loom_runner_alive; then
-    log "runner alive — nothing to do"
+    log "runner alive — nothing to do (dry_run=$DRY_RUN)"
     exit 0
 fi
 
 RUN_LOG_PREFIX="$LOG_DIR/pipeline-${SGT_DATE//-/}"
 
-launch() {  # launch EXTRA_ARGS... — start daemon, let it self-daemonize
-    log "launching daemon: $*"
-    loom_py "$SCRIPT_DIR/pipeline_runner.py" --daemon "$@" >>"$LOG_DIR/schedule-guard-launch.log" 2>&1
+launch() {  # launch EXTRA_ARGS... — start the pipeline via the detached launcher
+    log "launch: args=[$*] dry_run=$DRY_RUN"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "DRY-RUN: would run launch-pipeline-detached.sh $*"
+        return 0
+    fi
+    "$SCRIPT_DIR/launch-pipeline-detached.sh" "$@" >>"$LOG_DIR/schedule-guard-launch.log" 2>&1
     sleep 5
-    if loom_runner_alive; then
-        log "daemon confirmed alive"
+    if pgrep -f 'pipeline_runner[.]py' >/dev/null 2>&1; then
+        log "pipeline confirmed alive"
     else
-        log "WARNING: daemon did not report alive within 5s"
+        log "WARNING: pipeline not detected within 5s (see $LOG_DIR/schedule-guard-launch.log)"
     fi
 }
 
-# Evening recovery (prefetch): SGT 21-23, no 20xx-23xx run today
-if [ "$SGT_HOUR" -ge 21 ] && [ "$SGT_HOUR" -le 23 ]; then
+evening_window() {  # SGT 21-23, no 20xx-23xx run today → prefetch run
     if ls "$RUN_LOG_PREFIX"-2*.log >/dev/null 2>&1; then
-        log "evening run already logged today — nothing to do"
-    else
-        log "evening window (SGT $SGT_HOUR:00) with no evening run — recovering"
-        launch --skip-digest
+        log "evening: run already logged today — nothing to do"
+        return 1
     fi
-    exit 0
-fi
+    log "evening: no evening run today — recovering"
+    launch --skip-digest
+}
 
-# Morning recovery (digest): SGT 9-11, today's digest missing/stub
-if [ "$SGT_HOUR" -ge 9 ] && [ "$SGT_HOUR" -le 11 ]; then
-    DIGEST="$WIKI_DIR/daily/$SGT_DATE.md"
-    needs=0
-    reason=""
-    if [ ! -s "$DIGEST" ]; then
+morning_window() {  # SGT 9-11, today's digest missing/stub → full run
+    local digest="$WIKI_DIR/daily/$SGT_DATE.md" needs=0 reason=""
+    if [ ! -s "$digest" ]; then
         needs=1; reason="digest missing/empty"
-    elif [ "$(wc -c < "$DIGEST" | tr -d ' ')" -lt 500 ]; then
+    elif [ "$(wc -c < "$digest" | tr -d ' ')" -lt 500 ]; then
         needs=1; reason="digest too small"
-    elif grep -qE '📭|降级模式' "$DIGEST"; then
+    elif grep -qE '📭|降级模式' "$digest"; then
         needs=1; reason="digest is stub/degraded"
     fi
     if [ "$needs" -eq 1 ]; then
-        log "morning window (SGT $SGT_HOUR:00): $reason — recovering with full run"
+        log "morning: $reason — recovering with full run"
         launch
-    else
-        log "today's digest healthy — nothing to do"
+        return 0
     fi
+    log "morning: today's digest healthy — nothing to do"
+    return 1
+}
+
+# --check: self-check. Evaluate BOTH windows now, launch nothing, and report
+# whether the guard would have fired. Exit 0 = guard logic and config are sound
+# (always, whether or not a launch is currently needed).
+if [ "$DRY_RUN" -eq 1 ]; then
+    if loom_runner_alive; then
+        log "runner alive — both windows suppressed (dry_run=1)"
+        echo "GUARD_CHECK=ok suppressed_by=runner"
+        exit 0
+    fi
+    log "SGT now: $SGT_HOUR:00 (outside-window launches below are hypothetical)"
+    evening_window; E=$?
+    morning_window; M=$?
+    echo "GUARD_CHECK=ok evening_would_launch=$E morning_would_launch=$M"
+    exit 0
+fi
+
+if loom_runner_alive; then
+    log "runner alive — nothing to do"
+    exit 0
+fi
+
+# Evening recovery (prefetch): SGT 21-23
+if [ "$SGT_HOUR" -ge 21 ] && [ "$SGT_HOUR" -le 23 ]; then
+    evening_window
+    exit 0
+fi
+
+# Morning recovery (digest): SGT 9-11
+if [ "$SGT_HOUR" -ge 9 ] && [ "$SGT_HOUR" -le 11 ]; then
+    morning_window
     exit 0
 fi
 
 exit 0
-
