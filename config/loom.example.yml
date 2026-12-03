@@ -68,5 +68,14 @@ schedule_guard:
   enabled: true
   cron: "17 * * * *"
 
+# ── DLQ recovery on the schedule (scripts/install-dlq.sh → scripts/dlq-cron.sh) ─
+Cron line tag: managed-loom-dlq; cron writes must be done from a plain terminal.
+# Yields (exit 0, no-op) whenever a Smart Runner is alive; retry policy follows
+# the error_type classification in scripts/ingest/retry_dlq.py.
+dlq:
+  enabled: true
+  cron: "23 */6 * * *"
+  max_tasks: 0
+
 # Optional: Obsidian vault sync
 # obsidian_vault: /Volumes/t7_shield/ObsidianVault/llmwiki

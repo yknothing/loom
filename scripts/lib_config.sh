@@ -56,7 +56,8 @@ loom_cfg() {
 
 loom_runner_alive() {
     # True if a Smart Runner is alive: lock file + kill -0, or a live parallel_runner.
-    local lock="/tmp/loom-smart-runner.lock" pid
+    # LOOM_RUNNER_LOCK lets tests point the probe at a scratch lock (prod ignores it).
+    local lock="${LOOM_RUNNER_LOCK:-/tmp/loom-smart-runner.lock}" pid
     if [ -f "$lock" ]; then
         pid="$(cat "$lock" 2>/dev/null || true)"
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then

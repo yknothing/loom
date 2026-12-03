@@ -1,6 +1,6 @@
 # Deployment Plan — Cognitive Flywheel to Production
 
-Status: **draft** (2026-12-02, unit 1 of goal 9e4b5447). Target state = the 7 points below.
+Status: **draft** (2026-12-02, units 1–2 of goal 9e4b5447). Target state = the 7 points below.
 Every unit is a verifiable slice with a **Bar** (acceptance) and **verification commands**.
 A unit is done only when its commands pass from a plain terminal (R9: not "works in the agent shell").
 
@@ -55,10 +55,40 @@ uv run --with pyyaml --with feedparser --with pytest --with pytest-timeout pytho
 
 ⚠️ **Blocker found in unit 1**: `crontab <file>` (any write form) hangs indefinitely when run from the OpenClaw exec sandbox — the setuid `crontab` stalls in "Retrieve User by ID" (seen in `log show`). `crontab -l` works. The installer is proven against a file-backed fake `crontab` (8 tests) and must be run **once from a normal terminal** (or via an approved elevated exec) to land the line. This is the single remaining step for ②.
 
-### Unit 2 — DLQ recovery on the schedule
-Scope: crontab line for `scripts/ingest/retry_dlq.py` via the same installer pattern (`managed-loom-dlq`), guarded by `loom_runner_alive`.
-**Bar**: `crontab -l` shows the dlq line once; `retry_dlq.py --dry-run` exits 0 and prints stats; failed-task count in smoke drops below 200 or PERMANENT items appear in a risk report.
-**Verify**: `bash scripts/install-schedule-guard.sh --check`; `uv run … python3 scripts/ingest/retry_dlq.py --dry-run`; `bash scripts/smoke-test.sh | grep 'Failed tasks'`.
+### Unit 2 — DLQ recovery on the schedule  ✅ (code) / ⛔ crontab write blocked in agent sandbox
+Scope: `scripts/dlq-cron.sh` (new), `scripts/install-dlq.sh` (new), `scripts/lib_cron_install.sh` (new, shared), `scripts/install-schedule-guard.sh` (now a thin wrapper), `scripts/ingest/retry_dlq.py`, `config/loom.yml` (`dlq:` block), `tests/test_dlq_recovery.py` (new), `scripts/smoke-test.sh` (DLQ dry-run semantic check).
+
+Decisions:
+- **Installer generalised, not duplicated** (Subtract Before You Add): the merge/idempotent/remove logic moved into `lib_cron_install.sh`; `install-schedule-guard.sh` and `install-dlq.sh` are ~40-line wrappers that set `CRON_TAG / CRON_EXPR / CRON_COMMAND`. The 8 unit-1 guard tests are unchanged and still pass.
+- Cron line: `23 */6 * * * /usr/bin/lockf -s -t 0 -k $LOG_DIR/dlq.lock /bin/bash scripts/dlq-cron.sh >> $LOG_DIR/dlq.log 2>&1 # managed-loom-dlq` — schedule and paths from `dlq.cron` / `log_dir` (R1); `dlq.enabled: false` → removed.
+- `dlq-cron.sh` yields (`DLQ_SKIP`, exit 0) when `loom_runner_alive` — a live runner owns `ingest_tasks`; resetting rows under it would race.
+- **Base bug found & fixed**: `retry_dlq.py` crashed on import (`ModuleNotFoundError: timezone`) when run as a script — it has never executed. Fixed by putting `scripts/ingest` on `sys.path`.
+- **Policy tightened to match its own docstring**: PERMANENT (matched case-insensitively — prod holds one `'PERMANENT'` row) is never retried *and never archived* by a retry run; it surfaces only in `--report`. The old code archived all permanent items on the first run, which would have silently emptied the DLQ. `--dry-run` now opens the DB `mode=ro` (the old path ran schema exec + migration even in dry-run).
+- `LOOM_DB_OVERRIDE` / `LOOM_RUNNER_LOCK` env overrides exist for tests and the smoke probe copy; production ignores them.
+- smoke-test gained a semantic check (R8): runs `--dry-run` against a **copy** of the live DB and asserts exit 0 + `DLQ_DRY_RUN` line + sha256 unchanged.
+
+**Bar**
+- guard.sh 0 violations; pytest all green (**609 passed, 4 skipped**; base 586)
+- `retry_dlq.py --dry-run` exits 0, prints stats, DB byte-identical (353 → 353 on the real DB)
+- new crontab behaviour tests pass (15); installer `--check` reflects the dlq line (`install-dlq.sh --check`)
+- All changes committed
+- ⛔ `crontab -l` shows the dlq line once — **blocked in agent sandbox** (same setuid hang as unit 1); land it from a plain terminal via `bash scripts/install-dlq.sh` (wired into `deploy.sh` in unit 6)
+- ⏳ failed-task count < 200 — requires the cron line to actually run; current real-DB dry-run: `total_failed=353 retried=37 archived=0 permanent=316`. PERMANENT items already appear in the `--report` risk report.
+
+**Verify (plain terminal)**
+```bash
+cd /Users/th/GitHub/loom
+bash scripts/install-dlq.sh                  # → "dlq: installed"
+bash scripts/install-dlq.sh                  # → "dlq: no change (already installed)"
+bash scripts/install-dlq.sh --check          # → exit 0, prints the line
+crontab -l | grep -c managed-loom-dlq        # → 1
+uv run --with pyyaml --with feedparser python3 scripts/ingest/retry_dlq.py --dry-run   # → DLQ_DRY_RUN total_failed=... exit 0
+uv run --with pyyaml --with feedparser python3 scripts/ingest/retry_dlq.py --report    # → PERMANENT risk report
+bash scripts/smoke-test.sh | grep 'DLQ dry-run'
+```
+
+⚠️ **Known base problem (not fixed here)**: `smoke-test.sh` exits 1 early at the live `probe.py mimo` call under `set -e` (reproduced on base without this unit's changes); no summary line is printed. Everything before the probe, including the new DLQ check, passes.
+
 
 ### Unit 3 — Failure alerts to Telegram (independent of the agent session)
 Scope: `scripts/notify.py` reading `alerts.telegram_bot_token` / `alerts.telegram_chat_id` from `config/loom.yml`; called from `schedule-guard.sh` on `WARNING` and from `pipeline_runner` on step failure / digest failure. No-op with a visible ⚠️ log line when unconfigured (R7).
@@ -76,7 +106,7 @@ Scope: `pipeline_runner` step 6 `push` (sends digest via `notify.py`, falls back
 **Verify**: `cat $LOG_DIR/e2e-$(date +%Y%m%d).json | jq`; `smoke-test.sh | grep e2e`.
 
 ### Unit 6 — One-shot deploy script + runbook
-Scope: `scripts/deploy.sh` = guard → pytest → `install-schedule-guard.sh` → `install-dlq` (unit 2) → smoke → `--check` all; `docs/RUNBOOK.md` (recover from: no digest by SGT 12:00, runner stuck, proxy mass failure, DLQ > 300, disk/heat) distilled from the three workshop-skills; retire `setup-cron.sh` and fix `SCHEDULING.md`.
+Scope: `scripts/deploy.sh` = guard → pytest → `install-schedule-guard.sh` → `install-dlq.sh` (unit 2) → smoke → `--check` all; `docs/RUNBOOK.md` (recover from: no digest by SGT 12:00, runner stuck, proxy mass failure, DLQ > 300, disk/heat) distilled from the three workshop-skills; retire `setup-cron.sh` and fix `SCHEDULING.md`.
 **Bar**: on a clean checkout `bash scripts/deploy.sh` exits 0 and every `--check` passes; RUNBOOK has a tested command for each of the 5 failure modes (each command actually run once, output pasted in the PR).
 **Verify**: `bash scripts/deploy.sh; echo $?`.
 

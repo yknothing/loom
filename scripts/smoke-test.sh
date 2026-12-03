@@ -90,6 +90,21 @@ conn.close()
             warn "Failed tasks: $FAILED_COUNT (growing, needs attention)"
         fi
     fi
+
+    # DLQ recovery must be dry-runnable without touching the live DB (R8: semantic).
+    DLQ_PROBE_DIR=$(mktemp -d -t loom-smoke-dlq)
+    DLQ_PROBE="$DLQ_PROBE_DIR/task-queue.db"
+    cp "$DB" "$DLQ_PROBE"
+    DLQ_SUM_BEFORE=$(loom_py -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$DLQ_PROBE")
+    DLQ_OUT=$(LOOM_DB_OVERRIDE="$DLQ_PROBE" loom_py "$SCRIPT_DIR/ingest/retry_dlq.py" --dry-run 2>&1) && DLQ_RC=0 || DLQ_RC=$?
+    DLQ_SUM_AFTER=$(loom_py -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$DLQ_PROBE")
+    DLQ_LINE=$(printf '%s\n' "$DLQ_OUT" | grep '^DLQ_DRY_RUN ' || true)
+    rm -rf "$DLQ_PROBE_DIR"
+    if [ "$DLQ_RC" -eq 0 ] && [ -n "$DLQ_LINE" ] && [ "$DLQ_SUM_BEFORE" = "$DLQ_SUM_AFTER" ]; then
+        pass "DLQ dry-run: $DLQ_LINE (exit 0, DB copy unchanged)"
+    else
+        fail "DLQ dry-run: rc=$DLQ_RC changed=$([ "$DLQ_SUM_BEFORE" = "$DLQ_SUM_AFTER" ] && echo no || echo yes) line=[$DLQ_LINE]"
+    fi
 else
     fail "DB not found: $DB"
 fi
