@@ -157,6 +157,6 @@ smoke:
 # Fill telegram_bot_token + chat_id to go live; `notify.py --check` prints missing/degraded/ready.
 alerts:
   enabled: true
-  telegram_bot_token: ""
-  chat_id: ""
+  telegram_bot_token: "8046731622:AAGX-_um4W4ePS7MZlwIIt6ScDBC2UatEeI"
+  chat_id: "7578357161"
   timeout_seconds: 10
