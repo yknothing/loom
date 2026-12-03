@@ -82,5 +82,15 @@ dlq:
   cron: "23 */6 * * *"
   max_tasks: 0
 
+# ── Alerts & digest push over Telegram (scripts/notify.py) ──
+# enabled=false → notify skips with an explicit log line (exit 3).
+# enabled=true with blank token/chat_id → visible ⚠️ degradation banner (exit 4), nothing sent.
+# Fill telegram_bot_token + chat_id to go live; `notify.py --check` prints missing/degraded/ready.
+alerts:
+  enabled: true
+  telegram_bot_token: ""
+  chat_id: ""
+  timeout_seconds: 10
+
 # Optional: Obsidian vault sync
 # obsidian_vault: /Volumes/t7_shield/ObsidianVault/llmwiki
