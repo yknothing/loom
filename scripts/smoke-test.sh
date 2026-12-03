@@ -310,7 +310,11 @@ echo ""
 
 # 4. Provider probe
 echo "── Providers ──"
-PROBE_RESULT=$(loom_py "$SCRIPT_DIR/ingest/probe.py" mimo 2>&1)
+# The probe talks to a live provider. It is advisory (ADR-002), so a non-zero
+# exit must become a WARNING — not an abort. Under `set -e` a bare assignment
+# from a failing command substitution kills the script right here, which used to
+# hide every check after this line (including the summary).
+PROBE_RESULT=$(loom_py "$SCRIPT_DIR/ingest/probe.py" mimo 2>&1) || true
 if echo "$PROBE_RESULT" | grep -q "^OK"; then
     pass "Mimo: $PROBE_RESULT"
 else
