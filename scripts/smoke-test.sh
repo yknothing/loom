@@ -308,6 +308,21 @@ else
 fi
 echo ""
 
+# 3b. e2e evidence artifact (Unit 5, R8 semantic): the day's e2e-YYYYMMDD.json
+# is validated when present (shape: fetch/ingest/digest keys with bool ok) and only
+# warned about when absent — today's run may simply not have happened yet. A
+# step reporting ok=false is shown in the pass line; it is evidence, not a
+# malformed artifact. Paths from config (log_dir) via JSONL_DIR (R1).
+echo "── E2E Evidence ──"
+E2E_FILE="$JSONL_DIR/e2e-$(date '+%Y%m%d').json"
+E2E_OUT=$(loom_py "$SCRIPT_DIR/e2e_check.py" "$E2E_FILE" 2>&1) && E2E_RC=0 || E2E_RC=$?
+case "$E2E_RC" in
+    0) pass "e2e today: $E2E_OUT" ;;
+    1) fail "e2e today INVALID: $E2E_OUT" ;;
+    *) warn "e2e today: $E2E_OUT (today's run has not produced evidence yet)" ;;
+esac
+echo ""
+
 # 4. Provider probe
 echo "── Providers ──"
 # The probe talks to a live provider. It is advisory (ADR-002), so a non-zero

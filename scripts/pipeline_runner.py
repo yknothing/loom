@@ -45,6 +45,8 @@ try:
 except ImportError:
     from timezone import TZ
 
+import notify
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 LOOM_ROOT = SCRIPTS_DIR.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -68,6 +70,119 @@ PIPELINE_LOG = LOG_DIR / f"pipeline-{RUN_ID}.log"
 # Below this, save_digest_state() is NOT called so articles remain available
 # for the next run.
 MIN_ARTICLES_FOR_STATE_SAVE = 3
+
+# ── Step 6: push + e2e evidence artifact (Unit 5) ────────────
+def _today_digest_path() -> Path:
+    return WIKI_DIR / "daily" / f"{TZ.today().strftime('%Y-%m-%d')}.md"
+
+
+def e2e_path() -> Path:
+    """log_dir/e2e-YYYYMMDD.json (display TZ). One file per day, last full run wins."""
+    return LOG_DIR / f"e2e-{TZ.today().strftime('%Y%m%d')}.json"
+
+
+class _E2eTrace:
+    """Per-step evidence collected during one run; written to disk at finish or crash.
+
+    Plain JSON on disk by design: it does not depend on the pipeline_state DB
+    table, so a lost checkpoint never costs the run its evidence.
+    """
+
+    def __init__(self, run_id: str):
+        self.run_id = run_id
+        self.started_at = TZ.fmt_display()
+        self.steps: dict = {}
+
+    def record(self, step: str, ok, counts=None, duration_ms: int = 0, error=None):
+        rec = {"ok": bool(ok), "counts": counts if isinstance(counts, dict) else {},
+               "duration_ms": int(duration_ms)}
+        if error:
+            rec["error"] = str(error)[:300]
+        self.steps[step] = rec
+
+    def skip(self, step: str):
+        self.steps[step] = {"ok": True, "skipped": True, "counts": {}, "duration_ms": 0}
+
+    def fail(self, step: str, error) -> None:
+        self.record(step, False, error=error)
+
+    def write(self) -> Optional[Path]:
+        """Best-effort. Returns the path written, or None if log_dir is unwritable."""
+        doc = {"run_id": self.run_id, "started_at": self.started_at,
+               "finished_at": TZ.fmt_display()}
+        doc.update(self.steps)
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            path = e2e_path()
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2))
+            tmp.replace(path)
+            return path
+        except OSError as e:
+            _log(f"  ⚠️  e2e artifact not written: {e}")
+            return None
+
+
+def _digest_push_message(digest_path: Path) -> str:
+    """Title + first link + Top-N line from the digest. Pure."""
+    lines = [l.strip() for l in digest_path.read_text().splitlines() if l.strip()]
+    title = lines[0] if lines else digest_path.name
+    link = next((l for l in lines if l.startswith("🔗")), "")
+    top = next((l for l in lines if "Top " in l), "")
+    return "\n".join(l for l in (title, top, link) if l)
+
+
+def step_push(digest_path: Path) -> dict:
+    """Step 6: push the digest summary. Red line: no digest file → no push, no sent file."""
+    started = time.time()
+    _log_step(6, 6, "Push Digest")
+    try:
+        real = _is_real_digest(digest_path)
+    except OSError:
+        real = False
+    if not real:
+        _log("  ⏭️  No digest to push (missing or stub) — sent file NOT written")
+        return {"ok": False, "error": "no_digest", "counts": {}, "duration_ms": _ms(started)}
+
+    try:
+        text = _digest_push_message(digest_path)
+    except OSError as e:
+        # Vanished between the existence check and the read: same outcome as
+        # "no digest". Push is the last step and must never crash the run.
+        _log(f"  ⏭️  Digest unreadable, not pushed: {e}")
+        return {"ok": False, "error": f"digest_unreadable: {e}"[:200], "counts": {},
+                "duration_ms": _ms(started)}
+    res = notify.notify(text)
+    # sent-file status: pushed (delivered) | degraded (no token / transport
+    # error) | disabled (switch off). The exact cause stays in `error`.
+    status = "pushed" if res.status == "sent" else res.status
+    doc = {"digest": str(digest_path), "time": TZ.fmt_display(), "run_id": RUN_ID,
+           "status": status, "error": res.error or None}
+    if res.status == "sent":
+        doc["message_id"] = res.message_id
+    _write_json_atomic(LOG_DIR / "digest-sent.json", doc)
+    _log(f"  📤 Push {status}" + (f" ({doc['error']})" if doc["error"] else ""))
+    return {"ok": res.status == "sent", "counts": {"status": status},
+            "duration_ms": _ms(started),
+            "error": doc["error"] or (None if res.status == "sent" else res.status)}
+
+
+def _ms(started: float) -> int:
+    return int((time.time() - started) * 1000)
+
+
+def _write_json_atomic(path: Path, doc) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2))
+        tmp.replace(path)
+    except OSError as e:
+        _log(f"  ⚠️  could not write {path.name}: {e}")
+
+
+_TRACE: Optional[_E2eTrace] = None
+_STEP: str = ""   # step currently executing; a crash is attributed to it
 
 # Authoritative single-instance lock (Unit 4). Path from config (pipeline.lock_file)
 # via runner_lock.lock_path(); SMART_RUNNER_LOCK mirrors it for callers that
@@ -1349,6 +1464,12 @@ def run_pipeline(resume: bool = False, single_step: str = None,
     except ImportError:
         _ple = lambda *a, **k: None
 
+    # e2e evidence (Unit 5): full runs and --resume write the day's artifact.
+    # A --step rescue run is not an end-to-end run and never rewrites it.
+    global _TRACE, _STEP
+    _TRACE = _E2eTrace(RUN_ID)
+    _STEP = ""
+    write_e2e = not single_step
     try:
         _log_header(f"Cognitive Flywheel Pipeline — {RUN_ID}")
         _log(f"PID: {os.getpid()} | Log: {PIPELINE_LOG}")
@@ -1371,6 +1492,7 @@ def run_pipeline(resume: bool = False, single_step: str = None,
         # Determine starting step
         steps = ["fetch", "enqueue", "ingest", "sync", "digest"]
         start_idx = 0
+        _t = time.time()
 
         if resume:
             last = _get_last_checkpoint()
@@ -1398,7 +1520,9 @@ def run_pipeline(resume: bool = False, single_step: str = None,
             if _shutdown_requested:
                 _log("⚠️  Shutdown before fetch")
                 return 2
+            _STEP = "fetch"
             results["fetch"] = step_fetch_rss()
+            _TRACE.record("fetch", results["fetch"], duration_ms=_ms(_t))
             if not results["fetch"]:
                 _log_error("fetch", "pipeline_aborted_downstream_skipped")
                 _log("  ⛔ Pipeline aborted: fetch failed - enqueue/ingest/sync/digest skipped")
@@ -1406,15 +1530,21 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                 return 1
         else:
             _log("  ⏭️  Skipping fetch (resume/single-step)")
+            if resume:
+                _TRACE.skip("fetch")
 
         # ── Step 2: Enqueue ──
         if start_idx <= 1 and not single_step:
             if _shutdown_requested:
                 _log("⚠️  Shutdown before enqueue")
                 return 2
+            _STEP = "enqueue"
             results["enqueue"] = step_enqueue()
+            _TRACE.record("enqueue", True, counts=results["enqueue"], duration_ms=_ms(_t))
         else:
             _log("  ⏭️  Skipping enqueue (resume/single-step)")
+            if resume:
+                _TRACE.skip("enqueue")
 
         # ── Step 3: Ingest ──
         if start_idx <= 2 and (not single_step or single_step == "ingest"):
@@ -1423,27 +1553,35 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                 if _shutdown_requested:
                     _log("⚠️  Shutdown before ingest")
                     return 2
+                _STEP = "ingest"
                 ingest_stats = step_ingest(pending)
                 ingest_ok = derive_ingest_ok(ingest_stats)
             else:
                 _log("  ⚙️  No pending articles, skipping ingest")
                 _checkpoint("ingest", "completed",
                              metadata={"done": 0, "failed": 0, "remaining": 0})
+            _TRACE.record("ingest", ingest_ok, counts=ingest_stats, duration_ms=_ms(_t))
         else:
             _log("  ⏭️  Skipping ingest (resume)")
+            _TRACE.skip("ingest")
 
         # ── Step 4: Sync ──
         if start_idx <= 3 and not single_step:
             if _shutdown_requested:
                 _log("⚠️  Shutdown before sync")
                 return 2
+            _STEP = "sync"
             results["sync"] = step_sync_vault()
+            _TRACE.record("sync", results["sync"], duration_ms=_ms(_t))
         else:
             _log("  ⏭️  Skipping sync (resume/single-step)")
+            if resume:
+                _TRACE.skip("sync")
 
         # ── Step 5: Digest (ALWAYS runs — output guarantee) ──
         # NOTE: Even if shutdown was requested during ingest, we still run digest.
         # Digest is fast (<5 min) and is the primary user-facing output.
+        _STEP = "digest"
         if skip_digest:
             # RC1 fix: Check if today's digest is missing — if so, morning run
             # likely failed. Generate digest instead of skipping.
@@ -1452,6 +1590,7 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                 _log("  [STEP:digest/5] Recovery: today's digest missing or stub → generating")
                 digest_ok = step_digest(ingest_ok, ingest_stats)
                 results["digest"] = digest_ok
+                _TRACE.record("digest", digest_ok, duration_ms=_ms(_t))
                 if not digest_ok:
                     # 2026-11-30 semantics: failed digest keeps the marker in
                     # place so the next healthy run re-curates the same window.
@@ -1461,9 +1600,11 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                 _advance_digest_state("skip-digest mode")
                 _checkpoint("digest", "completed", metadata={"skipped": True,
                                "state_advanced": True})
+                _TRACE.skip("digest")
         elif start_idx <= 4 and (not single_step or single_step == "digest"):
             digest_ok = step_digest(ingest_ok, ingest_stats)
             results["digest"] = digest_ok
+            _TRACE.record("digest", digest_ok, duration_ms=_ms(_t))
             if not digest_ok:
                 # 2026-11-30 semantics (supersedes 2026-07-19 RC2 fix): a failed
                 # digest must NOT advance the marker — the articles stay in the
@@ -1471,6 +1612,18 @@ def run_pipeline(resume: bool = False, single_step: str = None,
                 _log("  🚫 Digest failed — marker intentionally NOT advanced (retry next run)")
         else:
             _log("  ⏭️  Skipping digest (resume)")
+            _TRACE.skip("digest")
+
+        # ── Step 6: Push (only a full run pushes; red line lives in step_push) ──
+        _STEP = "push"
+        _t = time.time()
+        if write_e2e and results.get("digest") is not False:
+            results["push"] = step_push(_today_digest_path())
+            _TRACE.record("push", results["push"]["ok"], counts=results["push"]["counts"],
+                          duration_ms=results["push"]["duration_ms"],
+                          error=results["push"].get("error"))
+        elif write_e2e:
+            _TRACE.record("push", False, error="digest_failed_not_pushed", duration_ms=0)
 
         # ── Summary ──
         _log_header("Pipeline Summary")
@@ -1499,8 +1652,16 @@ def run_pipeline(resume: bool = False, single_step: str = None,
         _log(f"💥 Pipeline crashed: {e}")
         import traceback
         _log(traceback.format_exc())
+        if _STEP and _STEP not in _TRACE.steps:
+            _TRACE.fail(_STEP, e)
         return 1
     finally:
+        if write_e2e:
+            path = _TRACE.write()
+            if path:
+                _log(f"  🧾 e2e evidence: {path}")
+        _TRACE = None
+        _STEP = ""
         _remove_pid()
         _release_runner_lock()
         _log(f"Done: {TZ.fmt_display()}")

@@ -90,10 +90,20 @@ bash scripts/smoke-test.sh | grep 'DLQ dry-run'
 ⚠️ **Known base problem (not fixed here)**: `smoke-test.sh` exits 1 early at the live `probe.py mimo` call under `set -e` (reproduced on base without this unit's changes); no summary line is printed. Everything before the probe, including the new DLQ check, passes.
 
 
-### Unit 3 — Failure alerts to Telegram (independent of the agent session)
-Scope: `scripts/notify.py` reading `alerts.telegram_bot_token` / `alerts.telegram_chat_id` from `config/loom.yml`; called from `schedule-guard.sh` on `WARNING` and from `pipeline_runner` on step failure / digest failure. No-op with a visible ⚠️ log line when unconfigured (R7).
-**Bar**: a forced-failure run (`LOOM_NOTIFY_TEST=1` path in tests only — no TEST_MODE in prod code) delivers a message; absence of config logs a WARNING and exits non-zero; tests assert the message body contains run_id + failing step.
-**Verify**: `uv run … python3 -m pytest tests -q -k notify`; manual: `python3 scripts/notify.py --message "unit3 probe"` → message arrives in Telegram.
+### Unit 3 — Telegram alerts module — ✅ **code complete, real sending awaits Bruce's token**
+Scope: `scripts/notify.py` reading the `alerts:` block (`enabled`, `telegram_bot_token`, `chat_id`, optional `timeout_seconds`) of `config/loom.yml` (R1). Token and chat_id ship as empty strings; no token was fabricated or copied from anywhere.
+Status: the module, its CLI and its tests are done. **Nothing is delivered until Bruce fills `alerts.telegram_bot_token` + `alerts.chat_id`.** Until then every call degrades loudly (R7), never silently.
+Not in this slice (deferred with the token): wiring `schedule-guard.sh` and step-failure alerts in `pipeline_runner` to call `notify` on WARNING / failure. The digest push (Unit 5) already goes through it.
+
+Decisions:
+- Exit codes are the contract callers branch on: `0` sent/ready · `1` transport/Telegram error · `3` disabled · `4` degraded · `5` --check missing. Three outcomes, three codes (sent / degraded / disabled never collide).
+- `alerts.enabled=false` → skip with one explicit `NOTIFY status=disabled` line, exit 3. Enabled with blank token or chat_id → `⚠️  NOTIFY status=degraded reason=…` naming the missing key, exit 4, nothing sent.
+- `--check` prints `ALERTS status=<missing|degraded|ready|disabled>` with the token masked to 4 chars. It never opens a socket.
+- HTTP via `urllib` (repo convention), Telegram Bot API `sendMessage`, JSON body, timeout from `alerts.timeout_seconds`. Tests stub `urlopen`; no test reaches the network.
+- Bar wording changed from the draft: the draft's "absence of config exits non-zero" holds (4/5), but the *delivery* half of the Bar cannot be met without a real token, so this unit is marked code-complete, not done.
+
+**Bar evidence**: `pytest tests/test_notify.py` → 16 passed (disabled skip, ⚠️ degradation banner + named missing key, three distinct exit codes, stubbed sendMessage URL/body, HTTP/network errors, timeout from config, --check three states, token never echoed); `python3 scripts/notify.py --check` against the live config → `ALERTS status=missing … token=(empty)`, exit 5.
+**Bruce's remaining step (one line)**: put the bot token and chat id into `config/loom.yml` under `alerts:`, run `python3 scripts/notify.py --check` until it says `ready`, then `python3 scripts/notify.py --message "unit3 probe"` once and confirm it arrives.
 
 ### Unit 4 — Single-instance lock unification + stale-lock policy — **DONE** (2026-12-02)
 
@@ -130,10 +140,20 @@ suite 628 passed, 4 skipped; `bash scripts/guard.sh` → 0 violations; manual
 
 **Verify**: `pytest tests/test_runner_lock.py -q`; `uv run … python3 scripts/pipeline_runner.py --status` shows `runner=alive(pid=…,age=…)` or `runner=free`.
 
-### Unit 5 — Script-level push + e2e evidence artifact
-Scope: `pipeline_runner` step 6 `push` (sends digest via `notify.py`, falls back to writing `log_dir/digest-sent.json`). E2E writes `log_dir/e2e-<date>.json` with per-step status, counts, durations.
-**Bar**: a production run (cron-launched, not dev shell — R9) produces `e2e-<date>.json` with `fetch.ok, ingest.ok, digest.ok, push.ok`; smoke-test gains a semantic check for it (R8).
-**Verify**: `cat $LOG_DIR/e2e-$(date +%Y%m%d).json | jq`; `smoke-test.sh | grep e2e`.
+### Unit 5 — Script-level push + e2e evidence artifact — ✅ **DONE** (2026-12-03)
+Scope: `pipeline_runner` step 6 `push` (`step_push`: digest summary via `notify.notify`, always records `log_dir/digest-sent.json`), `_E2eTrace` → `log_dir/e2e-YYYYMMDD.json`, `scripts/e2e_check.py`, smoke-test "E2E Evidence" section.
+
+Decisions:
+- **Red line held in one place**: `step_push` pushes only when today's digest is a *real* digest (`_is_real_digest`: exists and ≥1000 bytes — a degradation stub counts as missing). No digest → no Telegram call **and** no `digest-sent.json`.
+- Push message = digest title + "Top N" line + first 🔗 link (title, link, quality line). The body is not sent.
+- `digest-sent.json`: `{digest, time, run_id, status: pushed|degraded|disabled, error?, message_id?}`. Disabled is kept distinct from degraded — switch-off is a decision, missing token is a gap.
+- e2e file is **flat** (`doc["fetch"]`, not `doc["steps"]["fetch"]`): each step `{ok: bool, counts: dict, duration_ms: int, error?}`, plus `run_id`, `started_at`, `finished_at`. Steps skipped by `--resume` appear as `{ok: true, skipped: true, …}`; steps that never ran do not appear.
+- Crash safety: the trace is written in `finally`, so a crash still emits every completed step and attributes the in-flight one to `error`. It is plain JSON with no DB access (proven by a test with `sqlite3.connect` raising).
+- A `--step <single>` rescue run never rewrites the day's evidence; a full run or `--resume` does (last run of the day wins).
+- smoke-test semantic (R8): `e2e_check.py` → `0` present + valid shape (fetch/ingest/digest keys exist, `ok` is bool) → pass; `1` present but malformed → **fail**; `2` file absent → **warn** (today's run may not have happened yet). A valid file whose step reports `ok=false` still passes the *shape* check and names the step in the output — the smoke check validates the artifact, it does not re-judge the run (the pipeline's own exit code does that).
+
+**Bar evidence** (2026-12-03): `pytest tests/test_e2e_push.py tests/test_smoke_e2e.py` → 16 + 10 passed (no digest / stub digest → no push + no sent file; digest vanishing at read time does not crash; pushed/degraded/disabled recorded; message shape; per-step fields incl. `bool` ok and `int` duration_ms; crash best-effort; failed digest not pushed; fetch failure; e2e writer DB-free; blocked e2e path leaves exit code unchanged; single-step leaves evidence; resume marks skipped; smoke mapping present→pass, absent→warn-not-fail, malformed→fail). **Full suite: 670 passed, 4 skipped** (base 628 / 4; +42). **`bash scripts/guard.sh` → 0 violations.**
+⏳ **R9 production run still owed**: `log_dir/e2e-$(date +%Y%m%d).json` with `push.ok=true` can only appear after a cron-launched run *and* a real token. Until the token exists a real run will correctly show `push.ok=false, error=degraded`.
 
 ### Unit 6 — One-shot deploy script + runbook
 Scope: `scripts/deploy.sh` = guard → pytest → `install-schedule-guard.sh` → `install-dlq.sh` (unit 2) → smoke → `--check` all; `docs/RUNBOOK.md` (recover from: no digest by SGT 12:00, runner stuck, proxy mass failure, DLQ > 300, disk/heat) distilled from the three workshop-skills; retire `setup-cron.sh` and fix `SCHEDULING.md`.
