@@ -46,3 +46,4 @@ credentials.json
 *.key
 .credentials
 *.db-shm
+memory/test_credentials.md
