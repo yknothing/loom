@@ -1,0 +1,24 @@
+{
+  "title_zh": "被 pampering 为何不快乐:享乐型服务与修复型服务的心理分界",
+  "title_en": "Why I Don't Enjoy Being Pampered: The Psychological Line Between Luxury Grooming and Functional Care",
+  "summary_zh": "作者在维尔纽斯度假时走进第一家理发店,接受近一小时的热毛巾、按摩与香氛理容服务,却发现自己只是'忍受'而非享受。通过与牙科手术(意外愉悦)、理疗(愉快)、按摩(无法忍受)、足疗(恐惧)的对照,他发现决定体验的不是身体接触本身,而是服务的功能属性:被专业人士'修复'身体缺陷令人平静安全,而纯粹的美容 pampering 则被视为虚荣的装饰。文中'完全脆弱却极度安全'的悖论式体验颇具洞察力——功能性目的让亲密接触变得可接受,享乐性目的反而令人抗拒。最终作者自嘲式地决定买一个便携理发器,放弃对奢华理容的尝试。",
+  "category": "opinion",
+  "tags": ["personal-essay", "psychology", "grooming", "luxury-services", "healthcare-experience", "self-reflection", "travel-anecdote", "wellbeing"],
+  "people": [],
+  "orgs": [],
+  "key_insights": [
+    "决定服务体验的是功能属性而非接触本身:牙科手术、理疗等以'修复缺陷'为目的的专业操作令人平静愉悦,而美容 pampering 等以'享乐与虚荣'为目的的服务反而令人不适,即使两者的身体接触程度相同",
+    "存在'完全脆弱却极度安全'的悖论体验:躺在专业团队手中任其摆布,反而能带来被照料的疗愈感,这解释了为何有人会迷恋医疗环境甚至伪装病症",
+    "人用意义框架合理化亲密服务:把毛发视为'审美装饰'会让接受护理显得虚荣不可取,而视为'肉体缺陷'则接受修复顺理成章——同一对象的心理分类决定了服务的可接受度"
+  ],
+  "sentiment": "neutral",
+  "quality_score": 0.6,
+  "source_quality": {
+    "information_density": 0.35,
+    "analytical_depth": 0.45,
+    "uniqueness": 0.75,
+    "novelty": 0.6,
+    "timeliness": 0.2
+  },
+  "related_topics": ["服务体验心理学", "医疗与美容服务的感知差异", "消费体验与主观幸福感", "脆弱感与信任", "个人随笔写作"]
+}

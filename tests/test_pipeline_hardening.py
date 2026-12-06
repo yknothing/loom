@@ -387,6 +387,62 @@ class TestJsonQuoteRepair:
         parsed, err = _parse_json_content('{"a": "b",}')
         assert parsed is None and err.startswith("json_parse")
 
+    # ── Real glm-5.3-flash replies (U5a forensics, docs/analysis/u5a-forensics.md) ──
+    # Fixtures are verbatim `message.content` of real responses captured on
+    # 2026-12-05. a1 replies parsed cleanly; the four a2 replies carry
+    # unescaped ASCII quotes inside Chinese values.
+
+    FIXTURES = LOOM_ROOT / "tests" / "fixtures" / "glm53"
+
+    @pytest.mark.parametrize("name", [
+        "connecting-energy-use-to-scientific-output-with-s.a2",
+        "am-i-a-design-engineer.a2",
+        "india-is-on-the-move.a2",
+        "the-economy-is-a-hostage-situation.a2",
+    ])
+    def test_real_broken_reply_is_repaired(self, name):
+        """Every real broken reply must parse after repair, values intact."""
+        from ingest.worker import _parse_json_content
+        raw = (self.FIXTURES / name).read_text(encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(raw)  # guard: fixture really is broken JSON
+        parsed, err = _parse_json_content(raw)
+        assert err is None, f"{name}: expected repair, got {err}"
+        assert parsed["title_en"] and parsed["summary_zh"], "top-level keys must survive"
+
+    @pytest.mark.parametrize("name", [
+        "connecting-energy-use-to-scientific-output-with-s.a1",
+        "the-us-utterly-predictably-has-lost-measles-elimi.a1",
+        "i-dont-enjoy-being-pampered.a1", "i-dont-enjoy-being-pampered.a2",
+        "am-i-a-design-engineer.a1", "the-economy-is-a-hostage-situation.a1",
+        "india-is-on-the-move.a1",
+    ])
+    def test_real_clean_reply_is_untouched(self, name):
+        """Clean replies keep parsing and keep every value byte-identical."""
+        from ingest.worker import _parse_json_content
+        raw = (self.FIXTURES / name).read_text(encoding="utf-8")
+        parsed, err = _parse_json_content(raw)
+        assert err is None and parsed == json.loads(raw)
+
+    def test_real_hostage_title_keeps_quote_then_colon(self):
+        """hostage a2: `"人质困局":` inside title_zh must not be read as the terminator."""
+        from ingest.worker import _parse_json_content
+        raw = (self.FIXTURES / "the-economy-is-a-hostage-situation.a2").read_text(encoding="utf-8")
+        parsed, err = _parse_json_content(raw)
+        assert err is None, f"hostage a2 must be repaired, got {err}"
+        assert parsed["title_zh"] == (
+            'AI经济沦为"人质困局":黄仁勋丑闻复职暴露硅谷道德底线崩塌'
+        )
+        assert parsed["summary_zh"].startswith("《大西洋月刊》专栏作家Charlie Warzel")
+        assert parsed["title_en"].startswith("'The Economy Is a Hostage Situation'")
+        assert len(parsed["key_insights"]) == 5 and parsed["quality_score"] == 0.72
+
+    def test_inner_quote_before_colon_synthetic(self):
+        """`"X":Y` is the one pattern the old heuristic mis-read as a terminator."""
+        from ingest.worker import repair_json_quotes
+        raw = '{"a": "他说"人质经济":就是这样", "b": "好"}'
+        assert json.loads(repair_json_quotes(raw)) == {"a": '他说"人质经济":就是这样', "b": "好"}
+
 # ── A: curation timeout is config-driven ──────────────────────
 
 class TestCurationTimeoutConfig:

@@ -1,0 +1,27 @@
+{
+  "title_zh": "设计工程师的本质:工作于学科之间的关系,而非多技能标签堆叠",
+  "title_en": "Am I a Design Engineer? Working in the Relationships Between Disciplines, Not Merely Combining Them",
+  "summary_zh": "Jim Nielsen 撰文探讨"设计工程师"一词的语义漂移:当下流行用法过度偏向视觉设计与动画炫技,而"产品工程师"则滑向流水线式工程(如管理层层 AI 代理快速产出),两者都偏离了他心中的理想角色。他的核心论点是:设计工程不是多个学科的简单叠加,而是在学科之间的关系中工作——理解计算机擅长与不擅长什么、人类擅长与不擅长什么,进而判断如何用计算手段(或不用软件)解决人类问题。他偏爱 HCI(人机交互)框架,认为其天然的多学科性正是这类角色的土壤。文中最具洞察力的观点是:设计工程师因身处学科交界,最有资格论证"增加软件可能是更糟而非更好的解决方案"——答案有时只是一个更好的按钮、更清晰的文案,甚至一封邮件。文末他自嘲也许只是在为自己喜欢的工作寻找标签,自称"Jim Nielsen 式软件工匠"。",
+  "category": "opinion",
+  "tags": ["design-engineering", "product-engineering", "human-computer-interaction", "software-design", "role-definition", "multidisciplinary-thinking", "web-development"],
+  "people": [
+    {"name": "Jim Nielsen", "role": "独立开发者/科技博主", "org": "Jim Nielsen's Blog(个人博客)"}
+  ],
+  "orgs": ["Figma"],
+  "key_insights": [
+    "设计工程师的本质不在于横跨多学科的技能堆叠,而在于'在学科之间的关系中工作':既理解计算机的能力边界,也理解人类的认知边界,然后在交界处寻找解决方案。",
+    "行业术语已发生语义漂移:'设计工程师'被窄化为视觉设计与动画炫技(发推特的微交互、脱离浏览器与代码现实的 Figma 原型),'产品工程师'则偏向流水线式工程(如管理层层 AI 代理快速产出),两者各自丢失了一半的内涵。",
+    "最反直觉的洞察:因为设计工程师活在学科交界处,他们最有资格判断'这个问题或许根本不需要软件'——更好的按钮、更清晰的文字甚至一封邮件,可能优于新增一个功能。",
+    "HCI(人机交互)是这类角色的天然框架,因为它从一开始就要求计算机科学、设计、心理学、艺术等背景的人共同贡献,天然契合跨学科思考的工作方式。"
+  ],
+  "sentiment": "critical",
+  "quality_score": 0.75,
+  "source_quality": {
+    "information_density": 0.6,
+    "analytical_depth": 0.75,
+    "uniqueness": 0.8,
+    "novelty": 0.65,
+    "timeliness": 0.7
+  },
+  "related_topics": ["设计工程师角色演变", "AI 时代的软件工程分工", "人机交互(HCI)教育与实践", "反过度软件化与极简产品思维", "UX 工程师 vs 产品工程师"]
+}

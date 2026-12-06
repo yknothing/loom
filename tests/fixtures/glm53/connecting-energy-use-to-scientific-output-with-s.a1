@@ -1,0 +1,24 @@
+{
+  "title_zh": "NVIDIA提出Science per Joule指标:以科学产出衡量HPC能源效率",
+  "title_en": "Science per Joule: NVIDIA's New Metric Connecting HPC Energy Consumption to Scientific Output",
+  "summary_zh": "在功率预算固定的HPC数据中心中,能源已成为最稀缺的计算资源,每一焦耳的消耗都应转化为有用的科学成果。NVIDIA提出不应仅以FLOPS per watt衡量计算效率,因为该指标只反映浮点运算吞吐量,而非实际科学价值。文章倡导用Science per Joule这一新视角,将能源消耗直接与科学产出挂钩——例如完成一次模拟、预测一个蛋白质结构或生成一个蛋白质设计所需的能量。这一指标框架的转变,标志着HPC能效评估从底层硬件性能转向以科学任务成果为导向的衡量体系。",
+  "category": "hardware",
+  "tags": ["hpc", "energy-efficiency", "science-per-joule", "scientific-computing", "power-budget", "flops", "gpu-computing"],
+  "people": [],
+  "orgs": ["NVIDIA"],
+  "key_insights": [
+    "传统FLOPS per watt指标只能衡量计算吞吐量,无法反映每单位能源实际产出的科学价值,存在评估盲区",
+    "Science per Joule将能效衡量锚定在具体的科学成果上,如完成模拟、预测蛋白质结构、生成蛋白质设计所消耗的能量",
+    "对功率受限的HPC中心而言,能源是真正的约束条件,优化目标应从追求峰值性能转向最大化单位能耗的科学产出"
+  ],
+  "sentiment": "positive",
+  "quality_score": 0.75,
+  "source_quality": {
+    "information_density": 0.65,
+    "analytical_depth": 0.7,
+    "uniqueness": 0.7,
+    "novelty": 0.8,
+    "timeliness": 0.9
+  },
+  "related_topics": ["HPC功耗管理", "AI for Science", "绿色计算与可持续性", "GPU能效基准测试", "蛋白质结构预测"]
+}

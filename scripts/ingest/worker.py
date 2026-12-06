@@ -410,9 +410,19 @@ def repair_json_quotes(raw: str) -> str:
 
     LLMs occasionally emit values like  {"title": "OpenAI 发布 "GPT-5" 模型"}
     which is invalid JSON. A char-level scan tracks whether we are inside a
-    string; a quote that is NOT followed by a structural char (`,` `}` `]` `:`
-    or end) is treated as content and escaped. Already-valid JSON is untouched
-    because the caller only invokes this after json.loads has failed.
+    string, and whether that string is an object KEY or a VALUE. A quote is
+    treated as content (and escaped) unless it really terminates the string:
+
+      * inside a KEY: quote + `:` ends the key;
+      * inside a VALUE: quote + `}` / `]` / end-of-text ends the value, and
+        quote + `,` ends it only when the next member follows (`"key":` in an
+        object; anything in an array, where every element is a value).
+
+    So a quoted term inside a value is escaped even when it is followed by a
+    structural-looking char — `"人质困局":黄仁勋` and `"外骨骼",其后文` both
+    stay intact (glm-5.3-flash, docs/analysis/u5a-forensics.md). Already-valid
+    JSON is untouched because the caller only invokes this after json.loads
+    has failed.
 
     Returns the repaired text (best effort; may still be invalid — caller retries
     json.loads and gives up if that fails too).
@@ -420,13 +430,50 @@ def repair_json_quotes(raw: str) -> str:
     out = []
     i, n = 0, len(raw)
     in_str = False
-    structural_after = (",", "}", "]", ":")
+    in_key = False      # the string being scanned is an object KEY, not a value
+    stack = []          # open containers: '{' for objects, '[' for arrays
+    last_seen = ""      # last structural char seen outside any string
+    closing_after = ("}", "]")
+
+    def _opens_next_member(pos: int) -> bool:
+        """True when raw[pos:] reads as `"<key>":` — the next member of an
+        object. A real value terminator is followed by this shape; a quoted
+        term inside a value is followed by prose."""
+        while pos < n and raw[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n or raw[pos] != '"':
+            return False
+        end = raw.find('"', pos + 1)
+        if end <= pos + 1:
+            return False
+        k = end + 1
+        while k < n and raw[k] in " \t\r\n":
+            k += 1
+        if k >= n or raw[k] != ":":
+            return False
+        # A key is short and holds no newline; a sentence in a summary is not.
+        return "\n" not in raw[pos + 1:end] and end - pos - 1 <= 64
+
     while i < n:
         c = raw[i]
         if not in_str:
             out.append(c)
             if c == '"':
                 in_str = True
+                # Inside an object a string that does not follow a ':' is a
+                # key; everything else is a value. This is what tells
+                # `"key":` (terminator) apart from `"人质困局":黄仁勋`
+                # (content) — and, inside an array, never misreads an element
+                # for a key.
+                in_key = bool(stack) and stack[-1] == "{" and last_seen != ":"
+            elif c in "{[":
+                stack.append(c)
+                last_seen = c
+            elif c in "}]" and stack:
+                stack.pop()
+                last_seen = c
+            elif c in ",:":
+                last_seen = c
             i += 1
             continue
         # inside a string
@@ -442,12 +489,28 @@ def repair_json_quotes(raw: str) -> str:
             j = i + 1
             while j < n and raw[j] in " \t\r\n":
                 j += 1
-            if j >= n or raw[j] in structural_after:
-                # real terminator
+            if j >= n or raw[j] in closing_after:
+                # real terminator: end of text, or a closing bracket follows
+                out.append(c)
+                in_str = False
+            elif raw[j] == ":" and in_key:
+                # end of a key; the colon only ever follows a key
+                out.append(c)
+                in_str = False
+            elif raw[j] == "," and (
+                    in_key
+                    or (stack and stack[-1] == "[")
+                    or _opens_next_member(j + 1)
+            ):
+                # real terminator: the comma opens the next member. Inside an
+                # array every element is a value, so a comma there always ends
+                # the element; inside an object it does so only when the next
+                # member (`"key":`) follows.
                 out.append(c)
                 in_str = False
             else:
-                # unescaped inner quote -> escape it
+                # unescaped inner quote -> escape it. Covers `"X":Y` and
+                # `"X",prose` inside a value, and every quote before prose.
                 out.append('\\"')
             i += 1
             continue

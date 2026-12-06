@@ -1,0 +1,30 @@
+{
+  "title_zh": "印度崛起:人均GDP追平中国2009年水平,'大而穷'时代走向终结",
+  "title_en": "India is on the Move: Per-Capita GDP Matches China's 2009 Level as the Era of 'Big and Poor' Ends",
+  "summary_zh": "文章论证印度正经历21世纪最重大的经济转型之一:2025年人均GDP达10,039美元(PPP,2021年不变价),约为1990年的五倍,恰好相当于中国2009年水平——差距仅约15年,与中印改革开放的时间差(1978年 vs 1991年废除许可证制度)惊人吻合。极端贫困率从1993年的47.5%骤降至2023年的2.6%,数亿人在一代人之内摆脱赤贫;电力覆盖率、露天如厕率、婴儿死亡率、预期寿命等民生指标同步大幅改善。作者提出更深层的洞察:现代史上'人口大国必贫穷'的相关性正在终结——世界前九大国家已无一被世行列为低收入国家,贫困日益集中于小型脆弱冲突国家,证明埃利希的'人口炸弹'论混淆了相关与因果。按当前6%的人均增速,印度约15年内将成为人均2万美元的中等收入国家,尽管仍需解决劳动力与土地市场、空气污染和国家能力等结构性问题。",
+  "category": "business",
+  "tags": ["india-economy", "economic-development", "china-comparison", "poverty-reduction", "gdp-per-capita", "population-bomb", "emerging-markets", "development-economics"],
+  "people": [
+    {"name": "Paul Ehrlich", "role": "人口生物学家,《人口炸弹》作者", "org": "Stanford University"},
+    {"name": "Deng Xiaoping", "role": "中国前最高领导人,1978年改革开放推动者", "org": "Chinese Communist Party"},
+    {"name": "Mother Teresa", "role": "修女/人道主义者(作为旧印度贫困形象的文化引用)", "org": "Missionaries of Charity"}
+  ],
+  "orgs": ["World Bank", "Marginal Revolution"],
+  "key_insights": [
+    "印度2025年人均GDP(10,039美元PPP)已达中国2009年末水平,15年的发展时差恰与两国经济开放的时间差(1978 vs 1991)吻合,说明这主要是改革起点的时滞而非发展能力的差距",
+    "印度极端贫困率从1993年的47.5%降至2023年的2.6%(世行2.15/3美元线),数亿人一代之内脱贫,这是人类历史上规模最大的脱贫进程之一",
+    "印度目前人均增速(6%)已超过当年同期的中国,生活水平每12年翻一番;照此轨迹15年内将跻身人均2万美元的中等收入国家行列",
+    "'大而穷'的历史相关性正在终结:世界前九大国家无一为低收入国家,仅排名第十的埃塞俄比亚仍在列;贫困日益集中于小型脆弱冲突国家——埃利希的'人口炸弹'论将历史偶然误认为因果",
+    "民生基础指标发生质变:电力覆盖率从60%升至99.9%,露天如厕率从73.2%降至6.7%,婴儿死亡率下降72%,预期寿命提高近14年至72.2岁"
+  ],
+  "sentiment": "positive",
+  "quality_score": 0.85,
+  "source_quality": {
+    "information_density": 0.9,
+    "analytical_depth": 0.8,
+    "uniqueness": 0.7,
+    "novelty": 0.75,
+    "timeliness": 0.85
+  },
+  "related_topics": ["中印发展模式对比", "全球减贫进程", "人口与经济增长关系", "新兴市场经济转型", "国家能力与制度改革"]
+}

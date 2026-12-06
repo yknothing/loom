@@ -1,0 +1,24 @@
+{
+  "title_zh": "NVIDIA提出"每焦耳科学产出"新指标:重新定义HPC能效评估标准",
+  "title_en": "NVIDIA Introduces Science per Joule: Linking Energy Consumption to Scientific Output in HPC",
+  "summary_zh": "NVIDIA技术博客提出用"每焦耳科学产出"(science per joule)来重新评估高性能计算的能效问题。文章指出,对于在固定功率预算下运行的HPC中心,仅凭FLOPS每瓦等传统性能指标无法反映计算的真实价值。真正关键的问题是:完成一次模拟、预测一个蛋白质结构或生成一个蛋白质设计究竟需要消耗多少能量。这一指标框架将评估重心从纯硬件性能转向了科学产出与能耗的比值,反映了AI for Science时代对计算资源价值衡量的深层转变。",
+  "category": "science",
+  "tags": ["hpc", "energy-efficiency", "scientific-computing", "performance-metrics", "gpu", "sustainability", "nvidia"],
+  "people": [],
+  "orgs": ["NVIDIA"],
+  "key_insights": [
+    "传统HPC性能指标(如FLOPS每瓦)只衡量硬件层面的效率,无法反映每单位能耗实际产生的科学价值,NVIDIA主张用science per joule指标将能耗直接关联到科学产出",
+    "对于功率预算固定的HPC中心,能源是稀缺资源,评估标准应从"计算速度"转向"每焦耳能完成多少有意义的科学工作,如蛋白质结构预测或科学模拟"",
+    "这一指标转变体现了AI for Science趋势下计算价值评估的范式变化:GPU不仅要跑得快,更要在有限能源下最大化科学发现产出"
+  ],
+  "sentiment": "neutral",
+  "quality_score": 0.6,
+  "source_quality": {
+    "information_density": 0.35,
+    "analytical_depth": 0.55,
+    "uniqueness": 0.6,
+    "novelty": 0.65,
+    "timeliness": 0.8
+  },
+  "related_topics": ["高性能计算能效优化", "AI for Science", "数据中心可持续性", "GPU性能基准测试", "绿色计算"]
+}

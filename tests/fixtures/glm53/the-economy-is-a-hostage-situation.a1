@@ -1,0 +1,29 @@
+{
+  "title_zh": "AI经济的人质困局:黄仁勋'大到不能倒'折射硅谷道德妥协",
+  "title_en": "The Economy Is a Hostage Situation: Jensen Huang's Scandal and the AI Boom's Too-Big-to-Fail Logic",
+  "summary_zh": "Charlie Warzel在《大西洋月刊》撰文指出,黄仁勋已成为AI繁荣的系统性核心人物,Nvidia如同围绕他打造的'外骨骼'——有他在,AI进步与美国科技领导地位得以延续;没有他,投资者信心动摇、AI泡沫破裂。在黄仁勋因个人丑闻(涉及婚外情及与涉嫌中国情报资产者的关系)离岗11天后,风险资本与股东以中美AI竞争大局为由施压其复职,甚至默许Nvidia可能规避美国出口管制。作者强调特朗普在董事会恢复黄仁勋职务中发挥了空前作用,并将此事与'特朗普主义'的道德逻辑并置:个人诚信被系统性贬值。文章的核心警示是,AI经济已演变为'人质事件'——经济价值与地缘竞争成为豁免个人品行与国家安全底线的万能理由。",
+  "category": "opinion",
+  "tags": ["jensen-huang", "nvidia", "ai-bubble", "too-big-to-fail", "trumpism", "silicon-valley", "business-ethics", "us-china-ai-race"],
+  "people": [
+    {"name": "Charlie Warzel", "role": "科技评论作家/原文作者", "org": "The Atlantic"},
+    {"name": "Jensen Huang (黄仁勋)", "role": "CEO", "org": "Nvidia"},
+    {"name": "Donald Trump", "role": "美国总统", "org": "美国政府"}
+  ],
+  "orgs": ["Nvidia", "The Atlantic", "Daring Fireball"],
+  "key_insights": [
+    "黄仁勋个人已成为AI经济的系统性风险节点:他的去留直接决定投资者信心与AI泡沫存续,形成'大到不能倒'的个人化版本,公司治理被单一人物绑架。",
+    "风险资本与股东为黄仁勋复职辩护的逻辑是:美国对华AI竞争的胜负取决于黄仁勋的'为所欲为',甚至包括规避出口管制——以地缘竞争之名豁免道德与安全底线。",
+    "作者指出特朗普在董事会恢复黄仁勋职务中起了'客观上前所未有'的作用,认为此事与特朗普主义同构:权力与经济重要性成为免罪金牌,诚信不再是领导力的必要条件。",
+    "文章揭示AI行业的一个深层悖论:越是集中依赖个别领袖,整个生态就越脆弱,任何个体丑闻都可能成为引爆系统性危机的导火索。"
+  ],
+  "sentiment": "critical",
+  "quality_score": 0.72,
+  "source_quality": {
+    "information_density": 0.7,
+    "analytical_depth": 0.8,
+    "uniqueness": 0.8,
+    "novelty": 0.75,
+    "timeliness": 0.9
+  },
+  "related_topics": ["AI泡沫与投资信心", "科技巨头的政治影响力", "公司治理与创始人依赖", "美中AI出口管制博弈"]
+}
