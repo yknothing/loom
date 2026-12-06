@@ -122,6 +122,12 @@ def _pipeline_env(lock, monkeypatch):
     monkeypatch.setattr(pr, "LOG_DIR", d)
     monkeypatch.setattr(pr, "PIPELINE_LOG", d / "pipeline.log")
     monkeypatch.setenv("LOOM_LOG_DIR", str(d))
+    # step_push (unit 5) reads the real wiki dir if we do not isolate it: on a day
+    # with a real daily digest it would try to notify. WIKI_DIR → scratch, and
+    # step_push stubbed like every other step (defense in depth).
+    (d / "wiki" / "daily").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(pr, "WIKI_DIR", d / "wiki")
+    monkeypatch.setattr(pr, "step_push", lambda *a, **k: {"ok": True, "skipped": True, "counts": {}, "duration_ms": 0, "error": None})
     monkeypatch.setattr(pr, "_advance_digest_state", lambda reason="": None)
     monkeypatch.setattr(pr, "_apply_no_proxy_hosts", lambda h: None)
     monkeypatch.setattr(pr, "_load_network_config", lambda: {})
