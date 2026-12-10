@@ -408,3 +408,16 @@ select max(completed_at) from ingest_tasks where status='failed' and error_messa
 | 代理死但 fetch_order=direct_first 兜底 | 未能复核：代码里没有 fetch_order/direct_first；实际是 no_proxy_hosts 机制 |
 | pipeline_logger JSONL 未接入 cron run | 不成立：JSONL 与 cron run 一一对应 |
 | long_form outline+合成早已修复 | 代码层是；生产层 6 个月零成功 |
+
+## 10. 跨产品事故反馈：md 编辑器贴图故障复盘（2026-12-10）
+
+完整复盘：/Users/th/md-deployment/postmortem-20261210-upload-outage.md
+贴图目标静态追踪：/Users/th/md-deployment/paste-upload-target-trace.md
+
+对本计划的三项直接修正：
+
+1. **批次 0 形态修正**：服务器 curl 全绿 ≠ 用户侧正常（本次故障 10 天无监控覆盖、3 小时分层修复的核心教训）。E2E 场景必须从用户视角构造：真实 Chromium（Playwright）、带 Origin 头与跨源上下文、PNA/预检路径、断言「请求到达服务端」而非仅「服务端单元正常」。
+2. **批次 0 新增两个必做件**：a) md 服务浏览器级 E2E 场景（打开 9090/md/ → 注入剪贴板图片 → 断言 POST /md/upload 到达 + 响应 200 + 图片 URL 回读 200）；b) 服务器侧合成探针已实现（/Users/th/md-deployment/probe-upload.sh，带 Origin 跨源全链路，建议 cron 30 分钟，安装命令在脚本头部）。
+3. **升级必做项增补**：文章服务端持久化（IndexedDB 按 origin 隔离导致「换地址即失忆」假象，本次已实证）；出厂默认补丁（imgHost default → formCustom）必须随 deploy.sh 自动重放（4 个 chunk，/Users/th/md-deployment/ 有补丁后备份可对照）。
+
+其余行动项（A1-A7）见复盘文档第八节。
