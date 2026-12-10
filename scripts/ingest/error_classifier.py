@@ -94,6 +94,58 @@ def classify(error_msg: Optional[str]) -> ErrorType:
     return ErrorType.RECOVERABLE  # Default: assume recoverable
 
 
+# Keywords → fine-grained error kind, used for counting failures by cause.
+# `classify()` answers "retry or not"; `error_kind()` answers "what went wrong", so
+# a content-policy rejection is not folded into the same number as a malformed
+# reply (2026-12-05: 35 contentFilter failures were reported only as a blended
+# "failure rate 0.55").
+_ERROR_KIND_RULES = [
+    ("contentfilter", "content_filter"),
+    ("content_filter", "content_filter"),
+    ('"code":"1301"', "content_filter"),
+    ("code 1301", "content_filter"),
+    ("sensitivecontentdetected", "content_filter"),
+    ("json_parse", "json_parse"),
+    ("jsondecodeerror", "json_parse"),
+    ("validation:", "validation"),
+    ("http 400", "http_4xx"),
+    ("http 401", "http_4xx"),
+    ("http 402", "http_4xx"),
+    ("http 403", "http_4xx"),
+    ("http 404", "http_4xx"),
+    ("http 429", "rate_limit"),
+    ("http 500", "http_5xx"),
+    ("http 502", "http_5xx"),
+    ("http 503", "http_5xx"),
+    ("http 504", "http_5xx"),
+    ("timeout", "timeout"),
+    ("timed out", "timeout"),
+    ("connection reset", "network"),
+    ("connection refused", "network"),
+    ("urLError", "network"),
+    ("ssl", "network"),
+]
+
+
+def error_kind(error_msg: Optional[str]) -> str:
+    """Fine-grained cause of a failure: content_filter | json_parse | ...
+
+    Distinct from :func:`classify`, which only decides the retry policy.
+    `content_filter` is reported on its own so it is never blended into the
+    json_parse count.
+    """
+    msg = (str(error_msg) if error_msg else "").lower()
+    for keyword, kind in _ERROR_KIND_RULES:
+        if keyword in msg:
+            return kind
+    return "unclassified"
+
+
+def is_content_filter(error_msg: Optional[str]) -> bool:
+    """True when the provider rejected the request under its content policy."""
+    return error_kind(error_msg) == "content_filter"
+
+
 def should_retry_immediately(error_msg: Optional[str]) -> bool:
     """Should this error be retried right now (with backoff)?"""
     return classify(error_msg) == ErrorType.TRANSIENT

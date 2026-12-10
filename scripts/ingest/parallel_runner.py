@@ -49,6 +49,12 @@ from ingest.task_queue import TaskQueue
 from ingest.error_logger import log_failure
 from ingest.config import db_path
 
+try:
+    from ingest.pipeline_logger import log_event as _log_event
+except ImportError:  # pragma: no cover - pipeline_logger is always present in prod
+    def _log_event(event_name, **fields):
+        pass
+
 DB_PATH = db_path()
 
 _print_lock = Lock()
@@ -65,6 +71,8 @@ def work_one_task(
     """Process a single task. Called from worker threads."""
     from ingest.worker import call_llm
     from ingest.wiki_writer import write_ingest_result, append_log
+    from ingest.providers import fallback_provider, get_provider
+    from ingest.error_classifier import is_content_filter
 
     queue = TaskQueue(str(DB_PATH))
 
@@ -76,6 +84,7 @@ def work_one_task(
             return {"claimed": False}
 
         filepath = task["filepath"]
+        used_provider = provider
         result = call_llm(
             filepath=filepath,
             base_url=base_url,
@@ -84,6 +93,32 @@ def work_one_task(
             max_retries=max_retries,
             provider=provider,
         )
+
+        if not result["success"] and is_content_filter(result.get("error")):
+            # The provider refused the article under its own content policy.
+            # That is a property of the provider, not of the article, so the
+            # task is retried ONCE on the configured fallback provider instead
+            # of being failed (2026-12-05: 12 of 22 articles in one batch).
+            fb = fallback_provider()
+            if fb and fb != provider:
+                _log_event("ingest_provider_fallback", level="WARNING",
+                           task_id=task["id"], from_provider=provider,
+                           to_provider=fb, reason="content_filter")
+                # The fallback always speaks its own model: the primary model name
+                # (e.g. glm-5.3-flash) is meaningless on another provider.
+                model = get_provider(fb)["model"]
+                used_provider = fb
+                result = call_llm(
+                    filepath=filepath,
+                    base_url="",
+                    model=model,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    provider=fb,
+                )
+                result["error_log"] = (result.get("error_log") or []) + [
+                    {"attempt": 1, "phase": "http", "error_type": "content_filter",
+                     "message": "primary provider rejected the request (content policy)"}]
 
         if result["success"]:
             queue.complete_task(
@@ -109,6 +144,8 @@ def work_one_task(
                 "title": title,
                 "latency": result["latency_ms"],
                 "tokens": f"{result['input_tokens']}+{result['output_tokens']}",
+                "provider": used_provider,
+                "model": model,
             }
         else:
             queue.fail_task(task_id=task["id"], error=result["error"])
@@ -124,6 +161,8 @@ def work_one_task(
                 "title": Path(filepath).name[:60],
                 "error": result["error"][:120],
                 "error_log": result.get("error_log", []),
+                "provider": used_provider,
+                "model": model,
             }
     finally:
         queue.close()
