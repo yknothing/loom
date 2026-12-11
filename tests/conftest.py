@@ -106,7 +106,8 @@ def sample_wiki_pages(tmp_wiki):
 #      resolve inside tmp even there. Production never sets these env vars.
 #   2. pipeline_runner LOG_DIR / PIPELINE_LOG → scratch (in-process writers;
 #      per-test fixtures may override further).
-#   3. urllib.request.urlopen forbidden. Tests that need HTTP stub it inside
+#   3. urllib.request.urlopen and OpenerDirector.open (the build_opener path)
+#      forbidden. Tests that need HTTP stub it inside
 #      their own context (inner patch wins); anything else fails loudly here
 #      instead of reaching production.
 
@@ -130,3 +131,13 @@ def _isolate_production_paths(tmp_path, monkeypatch):
         raise AssertionError("test attempted a real network call (urlopen); stub it inside the test")
 
     monkeypatch.setattr(_ur, "urlopen", _forbidden)
+
+    # 2026-12-11: build_opener(...).open is a second urllib entry point and was
+    # not covered by the urlopen seal (notify proxy path, rss-fetch). Seal it the
+    # same way so a config-isolation slip fails loudly instead of reaching the
+    # network. Same rule: a test that needs HTTP stubs it in its own context.
+    def _forbidden_open(self, fullurl, data=None, timeout=None):
+        raise AssertionError(
+            "test attempted a real network call (opener.open); stub it inside the test")
+
+    monkeypatch.setattr(_ur.OpenerDirector, "open", _forbidden_open)
