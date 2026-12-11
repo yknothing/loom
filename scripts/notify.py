@@ -105,6 +105,22 @@ def _mask(token: str) -> str:
     return (token[:4] + "…" + "*" * 8) if token else "(empty)"
 
 
+def _opener(cfg: dict):
+    """Opener for the Telegram API call, or None for urllib default behavior.
+
+    `proxy_url` is config-driven (R1) because the cron environment has no shell
+    proxy variables: a direct connection to api.telegram.org gets reset by the
+    network, which is exactly the `connection reset` the pipeline push reported.
+    When unset, fall back to urllib's own env-proxy handling so interactive
+    sessions with HTTPS_PROXY keep working.
+    """
+    proxy = (cfg.get("proxy_url") or "").strip()
+    if not proxy:
+        return None
+    handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    return urllib.request.build_opener(handler)
+
+
 def send_message(text: str) -> NotifyResult:
     """The only function that opens a socket. Checks config first; never raises."""
     cfg = load_alerts_config()
@@ -120,8 +136,10 @@ def send_message(text: str) -> NotifyResult:
     req = urllib.request.Request(
         url, data=payload,
         headers={"Content-Type": "application/json", "Accept": "application/json"})
+    opener = _opener(cfg)
+    open_fn = opener.open if opener is not None else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=_timeout(cfg)) as resp:
+        with open_fn(req, timeout=_timeout(cfg)) as resp:
             body = json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
         return NotifyResult("error", error=f"telegram http {e.code}")

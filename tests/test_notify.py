@@ -184,3 +184,85 @@ class TestCheck:
         alerts()
         _run_cli(monkeypatch, ["--check"])
         assert net == []
+
+
+class TestProxySupport:
+    """proxy_url (config) must route the Telegram call through a proxy opener.
+
+    2026-12-10: the cron environment has no shell proxy variables, so a direct
+    connection to api.telegram.org is reset (`connection reset`). The proxy is
+    therefore config-driven (R1), not env-dependent.
+    """
+
+    CFG_PROXY = {
+        "enabled": True,
+        "telegram_bot_token": "1234:test",
+        "chat_id": "42",
+        "proxy_url": "http://127.0.0.1:7897",
+    }
+    CFG_PLAIN = {
+        "enabled": True,
+        "telegram_bot_token": "1234:test",
+        "chat_id": "42",
+    }
+
+    def test_proxy_url_builds_proxy_opener(self, monkeypatch):
+        import notify
+
+        monkeypatch.setattr(notify, "load_alerts_config", lambda: dict(self.CFG_PROXY))
+        captured = {}
+
+        class FakeHandler:
+            def __init__(self, mapping):
+                captured["handler"] = mapping
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                captured["opened"] = req.full_url
+
+                class R:
+                    def read(self):
+                        return b'{"ok": true, "result": {"message_id": 7}}'
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                return R()
+
+        monkeypatch.setattr(notify.urllib.request, "ProxyHandler", FakeHandler)
+        monkeypatch.setattr(notify.urllib.request, "build_opener", lambda handler: FakeOpener())
+
+        result = notify.send_message("probe")
+        assert result.status == "sent", result
+        assert captured["handler"].get("https") == "http://127.0.0.1:7897"
+        assert captured["opened"].endswith("/sendMessage")
+
+    def test_no_proxy_url_keeps_default_urlopen_path(self, monkeypatch):
+        import notify
+
+        monkeypatch.setattr(notify, "load_alerts_config", lambda: dict(self.CFG_PLAIN))
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+
+            class R:
+                def read(self):
+                    return b'{"ok": true, "result": {"message_id": 8}}'
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            return R()
+
+        monkeypatch.setattr(notify.urllib.request, "urlopen", fake_urlopen)
+
+        result = notify.send_message("probe")
+        assert result.status == "sent", result
+        assert calls and calls[0].endswith("/sendMessage")
