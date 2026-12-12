@@ -87,6 +87,21 @@ dlq:
 # morning run has not happened yet); at/after it, a missing digest is a FAILURE.
 smoke:
   digest_due_hour_sgt: 12
+  # Failed tasks are judged on RECENT failures only (scripts/ingest/queue_stats.py).
+  # Optional overrides; the defaults live in scripts/smoke-test.sh (7 / 10 / 25):
+  #   failed_window_days  -- window in days
+  #   failed_recent_max   -- more recent failures than this: WARNING
+  #   failed_pct_max      -- a higher failure rate in the window: WARNING
+
+# ── Outbound network (scripts/netproxy.py) ──
+# network.proxy_url is THE proxy for urllib callers (rss-fetch proxy stage, notify, probe):
+#   "http://host:port", "user:pass@" allowed. Unset = urllib's own behaviour (env / system
+#   proxy). A malformed value fails fast and is never replaced by a silent direct call.
+#   alerts.proxy_url (below) is the legacy location, still honoured while this is absent.
+network:
+  # proxy_url: "http://host:port"
+  # Hosts that stay direct even with a proxy configured.
+  no_proxy_hosts: []
 
 # ── Alerts & digest push over Telegram (scripts/notify.py) ──
 # enabled=false → notify skips with an explicit log line (exit 3).

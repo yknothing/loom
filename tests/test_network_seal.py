@@ -27,11 +27,17 @@ def test_notify_proxy_path_cannot_reach_network(monkeypatch):
     """The exact hole: notify with proxy_url configured and nothing stubbed."""
     import notify
 
+    import netproxy
+
     monkeypatch.setattr(notify, "load_alerts_config", lambda: {
         "enabled": True,
         "telegram_bot_token": "1234:test",
         "chat_id": "42",
-        "proxy_url": "http://proxy.invalid",
+    })
+    # 2026-12-12: the proxy is resolved by netproxy from config, and conftest
+    # blanks that for every test -- configure it here to open the exact hole.
+    monkeypatch.setattr(netproxy, "_load_network_config", lambda: {
+        "proxy_url": "http://proxy.invalid:8080",   # validated: it must carry a port
     })
     with pytest.raises(AssertionError, match="real network call"):
         notify.send_message("probe")

@@ -34,7 +34,7 @@ else
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('UPDATE ingest_tasks SET status=?, started_at=NULL WHERE status=?', ("pending", "running"))
+cur.execute('''UPDATE ingest_tasks SET status=?, started_at=NULL WHERE status=?''', ('pending', 'running'))
 if cur.rowcount > 0:
     print(f'RESET: {cur.rowcount} orphaned running tasks → pending')
 conn.commit()
@@ -47,7 +47,7 @@ PENDING=$(loom_py -c "
 import sqlite3
 conn = sqlite3.connect('$DB')
 cur = conn.cursor()
-cur.execute('SELECT COUNT(*) FROM ingest_tasks WHERE status=?', ("pending",))
+cur.execute('''SELECT COUNT(*) FROM ingest_tasks WHERE status=?''', ('pending',))
 print(cur.fetchone()[0])
 conn.close()
 ")
@@ -126,13 +126,24 @@ if [ "$RESTART_COUNT" -ge "$MAX_RESTARTS" ]; then
     exit 1
 fi
 
-echo "RESTART: ingest process dead, $PENDING pending tasks (restart $((RESTART_COUNT + 1))/$MAX_RESTARTS)"
+# The provider to restart with is the configured default (R1). This command
+# used to say "--provider mimo" long after zai became providers.default: a
+# watchdog restart would have switched the pipeline to another provider -- and
+# another API key -- than every scheduled run uses. No default, no restart.
+PROVIDER="$(loom_cfg providers.default 2>/dev/null || true)"
+if [ -z "$PROVIDER" ]; then
+    echo "ALERT: providers.default is not set in config/loom.yml — not guessing a provider to restart with"
+    echo "  Pending tasks: $PENDING — set providers.default, then re-run"
+    exit 1
+fi
+
+echo "RESTART: ingest process dead, $PENDING pending tasks (restart $((RESTART_COUNT + 1))/$MAX_RESTARTS, provider $PROVIDER)"
 
 # ── Restart ingest ──
 TIMESTAMP=$(date '+%Y%m%d-%H%M%S')
-cd /Users/th/GitHub/loom
+cd "$LOOM_ROOT"
 nohup env https_proxy=$PROXY $LOOM_PYTHON -u -m scripts.ingest.parallel_runner \
-    --provider mimo --workers 1 --delay 5 --max-retries 5 \
+    --provider "$PROVIDER" --workers 1 --delay 5 --max-retries 5 \
     --pid-file "$PID_FILE" \
     --heartbeat-file "$HEARTBEAT_FILE" \
     > "$LOG_DIR/ingest-watchdog-${TIMESTAMP}.log" 2>&1 &

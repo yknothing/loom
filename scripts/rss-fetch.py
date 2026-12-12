@@ -26,6 +26,8 @@ from http.client import IncompleteRead
 from socket import timeout as SocketTimeout
 from urllib.error import URLError, HTTPError
 
+import netproxy
+
 
 # Module-level timeout, set from CLI
 _timeout = 30
@@ -101,8 +103,16 @@ def strip_html(html: str) -> str:
 
 
 def _proxy_in_use() -> bool:
-    """True if any proxy is configured (env vars or macOS system proxy)."""
-    return bool(urllib.request.getproxies())
+    """True if the proxy stage actually has a proxy behind it.
+
+    2026-12-12: the proxy from config (netproxy) counts first. The environment
+    counts only when it names a proxy: under the launcher's no_proxy='*',
+    getproxies() is {'no': '*'} -- non-empty, but it names no proxy.
+    """
+    if netproxy.proxy_url():
+        return True
+    return any(key.lower() != "no" and value
+               for key, value in urllib.request.getproxies().items())
 
 
 def _direct_opener(ssl_ctx):
@@ -179,12 +189,18 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
             except Exception:
                 continue
 
+    # The proxy stage. Since 2026-12-12 it goes through netproxy: the proxy is the
+    # configured one. Before, a bare urlopen() read the environment -- and under
+    # the launcher's no_proxy='*' that was a direct connection, so the feeds that
+    # direct-first could not reach failed here too (44 resets on 2026-12-11).
+    # Without a configured proxy this is still plain urlopen().
+    #
     # Skip the proxy retry loop entirely when direct-first already succeeded.
     for attempt in range(1, (max_retries + 1) if feed is None else 1):
         ssl_ctx = ssl_contexts[min(attempt - 1, len(ssl_contexts) - 1)]
         try:
             request = urllib.request.Request(url, headers=headers)
-            response = urllib.request.urlopen(request, timeout=timeout_secs, context=ssl_ctx)
+            response = netproxy.open_url(request, timeout=timeout_secs, context=ssl_ctx)
             raw_data = response.read()
             feed = feedparser.parse(raw_data)
             break
@@ -206,6 +222,11 @@ def fetch_feed(feed_config: dict, existing_hashes: set, raw_dir: Path, dry_run: 
             else:
                 last_error = e
                 break  # fall through to the config-gated direct fallback below
+        except netproxy.ProxyConfigError as e:
+            # The configured proxy is unusable: a config defect, not a flaky
+            # feed. No retry, and above all no silent direct attempt (R7).
+            stats["errors"].append(f"Proxy config error: {e}")
+            return stats
         except Exception as e:
             stats["errors"].append(f"Unexpected error: {e}")
             return stats

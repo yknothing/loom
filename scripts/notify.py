@@ -41,6 +41,12 @@ except ImportError:  # run as a script: scripts/ is on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from ingest import config as _config
 
+try:
+    import netproxy
+except ImportError:  # imported as scripts.notify without scripts/ on sys.path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import netproxy
+
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_DISABLED = 3
@@ -105,22 +111,6 @@ def _mask(token: str) -> str:
     return (token[:4] + "…" + "*" * 8) if token else "(empty)"
 
 
-def _opener(cfg: dict):
-    """Opener for the Telegram API call, or None for urllib default behavior.
-
-    `proxy_url` is config-driven (R1) because the cron environment has no shell
-    proxy variables: a direct connection to api.telegram.org gets reset by the
-    network, which is exactly the `connection reset` the pipeline push reported.
-    When unset, fall back to urllib's own env-proxy handling so interactive
-    sessions with HTTPS_PROXY keep working.
-    """
-    proxy = (cfg.get("proxy_url") or "").strip()
-    if not proxy:
-        return None
-    handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    return urllib.request.build_opener(handler)
-
-
 def send_message(text: str) -> NotifyResult:
     """The only function that opens a socket. Checks config first; never raises."""
     cfg = load_alerts_config()
@@ -136,11 +126,15 @@ def send_message(text: str) -> NotifyResult:
     req = urllib.request.Request(
         url, data=payload,
         headers={"Content-Type": "application/json", "Accept": "application/json"})
-    opener = _opener(cfg)
-    open_fn = opener.open if opener is not None else urllib.request.urlopen
+    # The proxy is netproxy's business: config-driven, and not to be vetoed by
+    # the launcher's no_proxy='*' (2026-12-12). Without a configured proxy this
+    # is plain urlopen().
     try:
-        with open_fn(req, timeout=_timeout(cfg)) as resp:
+        with netproxy.open_url(req, timeout=_timeout(cfg)) as resp:
             body = json.loads(resp.read().decode("utf-8") or "{}")
+    except netproxy.ProxyConfigError as e:
+        # The configured proxy is unusable: say so. Never send direct instead (R7).
+        return NotifyResult("error", error=f"telegram proxy config error: {e}")
     except urllib.error.HTTPError as e:
         return NotifyResult("error", error=f"telegram http {e.code}")
     except urllib.error.URLError as e:

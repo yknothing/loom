@@ -3,14 +3,22 @@
 Spec: 10-09 frozen fix #1 (no_proxy for domestic LLM hosts) + 11-02
 config-gated direct-fallback rescue for RSS fetch when the proxy path dies.
 """
+import email.message
+import io
 import os
+import urllib.request
 from importlib import import_module
 from unittest.mock import MagicMock
 
 import pytest
 
+import netproxy
+
 pipeline_runner = import_module("pipeline_runner")
 rss_fetch = import_module("rss-fetch")
+
+# Captured at import time, BEFORE the conftest seal replaces OpenerDirector.open.
+_REAL_OPEN = urllib.request.OpenerDirector.open
 
 
 class TestApplyNoProxyHosts:
@@ -54,7 +62,21 @@ class TestProxyInUse:
         for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
                     "ALL_PROXY", "all_proxy"):
             monkeypatch.delenv(var, raising=False)
+        # 2026-12-12: a configured proxy (netproxy) counts too -- none is configured here.
+        monkeypatch.setattr(rss_fetch.netproxy, "proxy_url", lambda: "")
         monkeypatch.setattr(rss_fetch.urllib.request, "getproxies", lambda: {})
+        assert rss_fetch._proxy_in_use() is False
+
+    def test_true_when_only_the_config_proxy_is_set(self, monkeypatch):
+        monkeypatch.setattr(rss_fetch.netproxy, "proxy_url", lambda: "http://127.0.0.1:7897")
+        monkeypatch.setattr(rss_fetch.urllib.request, "getproxies", lambda: {})
+        assert rss_fetch._proxy_in_use() is True
+
+    def test_bare_no_proxy_star_is_not_a_proxy(self, monkeypatch):
+        # launch-pipeline-detached.sh exports no_proxy='*' for uv; getproxies()
+        # then returns {'no': '*'} -- non-empty, but it names no proxy.
+        monkeypatch.setattr(rss_fetch.netproxy, "proxy_url", lambda: "")
+        monkeypatch.setattr(rss_fetch.urllib.request, "getproxies", lambda: {"no": "*"})
         assert rss_fetch._proxy_in_use() is False
 
 
@@ -130,3 +152,105 @@ class TestFetchOrderDirectFirst:
         assert stats["direct_fallback"] is True
         assert stats["errors"] == []
         assert urlopen.call_count == 3  # 3 proxy attempts attempted after direct-first failed
+
+
+# ── 2026-12-12: the proxy stage must use the proxy from config ──────────────
+
+
+class _TransportResponse(io.BytesIO):
+    code = status = 200
+    reason = msg = "OK"
+
+    def info(self):
+        return email.message.Message()
+
+
+def _capture_transport(monkeypatch):
+    """REAL urllib opener chain; only the transport boundary (do_open) is fake."""
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", _REAL_OPEN)
+    seen = []
+
+    def fake_do_open(self, http_class, req, **http_conn_args):
+        seen.append({"connect_to": req.host,                            # TCP/TLS peer
+                     "tunnel_to": getattr(req, "_tunnel_host", None),  # CONNECT target
+                     "url": req.full_url})
+        return _TransportResponse(b"<rss><channel><title>t</title></channel></rss>")
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", fake_do_open)
+    return seen
+
+
+class TestProxyStageUsesConfigProxy:
+    """The proxy retry loop must use the proxy from config.
+
+    2026-12-12 root cause: launch-pipeline-detached.sh / loom_py export
+    no_proxy='*' (for uv). urllib.getproxies() then returns {'no': '*'} and the
+    bare-urlopen "proxy stage" was a direct connection: in cron the stage never
+    proxied, and blocked feeds failed every night (44 resets on 2026-12-11).
+    Correct: the request reaches the transport already routed through the
+    configured proxy, in both fetch orders.
+    """
+
+    PROXY_HOST = "127.0.0.1:7897"
+
+    def _feed(self):
+        return {"name": "T", "url": "https://example.com/feed"}
+
+    def _cron_like_env(self, monkeypatch):
+        monkeypatch.setenv("no_proxy", "*")
+        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        # getproxies() as the cron launcher makes it look: non-empty, no proxy.
+        monkeypatch.setattr(rss_fetch.urllib.request, "getproxies", lambda: {"no": "*"})
+        monkeypatch.setattr(netproxy, "_load_network_config",
+                            lambda: {"proxy_url": "http://" + self.PROXY_HOST})
+        return _capture_transport(monkeypatch)
+
+    def test_proxy_first_stage_is_routed_through_the_config_proxy(self, tmp_path, monkeypatch):
+        seen = self._cron_like_env(monkeypatch)
+        stats = rss_fetch.fetch_feed(self._feed(), set(), tmp_path, dry_run=True,
+                                     fetch_order="proxy_first")
+        assert stats["errors"] == [], stats
+        assert [(s["connect_to"], s["tunnel_to"]) for s in seen] == [
+            (self.PROXY_HOST, "example.com")]
+
+    def test_direct_first_falls_back_to_the_config_proxy(self, tmp_path, monkeypatch):
+        seen = self._cron_like_env(monkeypatch)
+        # The direct stage dies the way a blocked feed dies in cron.
+        monkeypatch.setattr(rss_fetch, "_direct_opener",
+                            MagicMock(side_effect=OSError("[Errno 54] Connection reset by peer")))
+        stats = rss_fetch.fetch_feed(self._feed(), set(), tmp_path, dry_run=True,
+                                     fetch_order="direct_first")
+        assert stats["direct_first"] is False
+        assert stats["errors"] == [], stats
+        # The proxy stage succeeded: no "direct rescue" was needed.
+        assert stats["direct_fallback"] is False
+        assert [(s["connect_to"], s["tunnel_to"]) for s in seen] == [
+            (self.PROXY_HOST, "example.com")]
+
+    def test_without_a_configured_proxy_the_stage_is_the_old_urlopen(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rss_fetch.time, "sleep", lambda s: None)
+        monkeypatch.setattr(netproxy, "_load_network_config", lambda: {})
+        calls = []
+        resp = MagicMock()
+        resp.read.return_value = b"<rss><channel/></rss>"
+        monkeypatch.setattr(rss_fetch.urllib.request, "urlopen",
+                            lambda req, **kw: calls.append(req.full_url) or resp)
+        stats = rss_fetch.fetch_feed(self._feed(), set(), tmp_path, dry_run=True)
+        assert stats["errors"] == [] and calls == ["https://example.com/feed"]
+
+    def test_malformed_proxy_is_an_error_never_a_direct_rescue(self, tmp_path, monkeypatch):
+        # A config defect is not a flaky feed: say so, and do not quietly go direct (R7).
+        self._cron_like_env(monkeypatch)
+        monkeypatch.setattr(netproxy, "_load_network_config", lambda: {
+            "proxy_url": "http://user:secret@127.0.0.1", "proxy_source": "network.proxy_url"})
+        direct = MagicMock(side_effect=OSError("[Errno 54] Connection reset by peer"))
+        monkeypatch.setattr(rss_fetch, "_direct_opener", direct)
+        stats = rss_fetch.fetch_feed(self._feed(), set(), tmp_path, dry_run=True,
+                                     allow_direct_fallback=True, fetch_order="direct_first")
+        assert len(stats["errors"]) == 1, stats
+        assert stats["errors"][0].startswith("Proxy config error: "), stats
+        assert "network.proxy_url" in stats["errors"][0] and "secret" not in stats["errors"][0]
+        assert stats["direct_fallback"] is False
+        # Only the two direct-first attempts: no "rescue" attempt after the config error.
+        assert direct.call_count == 2

@@ -51,7 +51,7 @@ def net(monkeypatch):
     """Stub urlopen. Records every request; no real socket is ever opened."""
     calls = []
 
-    def fake_urlopen(req, timeout=None):
+    def fake_urlopen(req, data=None, timeout=None, context=None):
         calls.append(req)
         return _ok_resp()
     monkeypatch.setattr(notify.urllib.request, "urlopen", fake_urlopen)
@@ -184,85 +184,91 @@ class TestCheck:
         alerts()
         _run_cli(monkeypatch, ["--check"])
         assert net == []
+# ── 2026-12-12: the proxy comes from config and no_proxy='*' cannot veto it ──
+import email.message   # noqa: E402
+import urllib.request  # noqa: E402
+
+# Captured at import time, BEFORE the conftest seal replaces OpenerDirector.open.
+_REAL_OPEN = urllib.request.OpenerDirector.open
+
+
+def _capture_transport(monkeypatch, body):
+    """REAL urllib opener chain; only the transport boundary (do_open) is fake."""
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", _REAL_OPEN)
+    seen = {}
+
+    def fake_do_open(self, http_class, req, **http_conn_args):
+        seen["connect_to"] = req.host                            # TCP/TLS peer
+        seen["tunnel_to"] = getattr(req, "_tunnel_host", None)  # CONNECT target
+        seen["url"] = req.full_url
+        resp = io.BytesIO(body)
+        resp.status = resp.code = 200
+        resp.reason = resp.msg = "OK"
+        resp.info = lambda: email.message.Message()
+        return resp
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", fake_do_open)
+    return seen
 
 
 class TestProxySupport:
-    """proxy_url (config) must route the Telegram call through a proxy opener.
+    """The Telegram call must use the proxy from config, whatever the shell says.
 
-    2026-12-10: the cron environment has no shell proxy variables, so a direct
-    connection to api.telegram.org is reset (`connection reset`). The proxy is
-    therefore config-driven (R1), not env-dependent.
+    2026-12-11 root cause: launch-pipeline-detached.sh and loom_py export
+    no_proxy='*' for uv and every child inherits it. urllib's own
+    ProxyHandler.proxy_open() then drops a configured proxy (proxy_bypass() is
+    True for a bare '*') -- verified in the cron-faithful env: getMe was
+    "Connection reset by peer" although a proxy_url was configured. Correct
+    behaviour: the request reaches the transport routed through the config
+    proxy, no_proxy or not.
     """
 
-    CFG_PROXY = {
-        "enabled": True,
-        "telegram_bot_token": "1234:test",
-        "chat_id": "42",
-        "proxy_url": "http://127.0.0.1:7897",
-    }
-    CFG_PLAIN = {
-        "enabled": True,
-        "telegram_bot_token": "1234:test",
-        "chat_id": "42",
-    }
+    CFG = {"enabled": True, "telegram_bot_token": "1234:test", "chat_id": "42"}
+    PROXY_HOST = "127.0.0.1:7897"
+    BODY = b'{"ok": true, "result": {"message_id": 7}}'
 
-    def test_proxy_url_builds_proxy_opener(self, monkeypatch):
+    def _stub(self, monkeypatch, network):
         import notify
+        monkeypatch.setattr(notify, "load_alerts_config", lambda: dict(self.CFG))
+        monkeypatch.setattr(notify.netproxy, "_load_network_config", lambda: dict(network))
 
-        monkeypatch.setattr(notify, "load_alerts_config", lambda: dict(self.CFG_PROXY))
-        captured = {}
-
-        class FakeHandler:
-            def __init__(self, mapping):
-                captured["handler"] = mapping
-
-        class FakeOpener:
-            def open(self, req, timeout=None):
-                captured["opened"] = req.full_url
-
-                class R:
-                    def read(self):
-                        return b'{"ok": true, "result": {"message_id": 7}}'
-
-                    def __enter__(self):
-                        return self
-
-                    def __exit__(self, *a):
-                        return False
-
-                return R()
-
-        monkeypatch.setattr(notify.urllib.request, "ProxyHandler", FakeHandler)
-        monkeypatch.setattr(notify.urllib.request, "build_opener", lambda handler: FakeOpener())
-
+    def test_config_proxy_is_used_despite_no_proxy_star(self, monkeypatch):
+        import notify
+        monkeypatch.setenv("no_proxy", "*")
+        monkeypatch.setenv("NO_PROXY", "*")
+        self._stub(monkeypatch, {"proxy_url": "http://" + self.PROXY_HOST})
+        seen = _capture_transport(monkeypatch, self.BODY)
         result = notify.send_message("probe")
-        assert result.status == "sent", result
-        assert captured["handler"].get("https") == "http://127.0.0.1:7897"
-        assert captured["opened"].endswith("/sendMessage")
+        assert result.status == "sent" and result.message_id == 7, result
+        assert seen["connect_to"] == self.PROXY_HOST        # connects to the proxy
+        assert seen["tunnel_to"] == "api.telegram.org"      # tunnels to Telegram
+        assert seen["url"].endswith("/sendMessage")
 
-    def test_no_proxy_url_keeps_default_urlopen_path(self, monkeypatch):
+    def test_no_configured_proxy_keeps_the_default_urlopen_path(self, monkeypatch):
         import notify
-
-        monkeypatch.setattr(notify, "load_alerts_config", lambda: dict(self.CFG_PLAIN))
+        self._stub(monkeypatch, {})
         calls = []
 
-        def fake_urlopen(req, timeout=None):
-            calls.append(req.full_url)
-
-            class R:
-                def read(self):
-                    return b'{"ok": true, "result": {"message_id": 8}}'
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *a):
-                    return False
-
-            return R()
+        def fake_urlopen(req, data=None, timeout=None, context=None):
+            calls.append(req)
+            resp = io.BytesIO(self.BODY)
+            resp.status = 200
+            return resp
 
         monkeypatch.setattr(notify.urllib.request, "urlopen", fake_urlopen)
-
         result = notify.send_message("probe")
         assert result.status == "sent", result
-        assert calls and calls[0].endswith("/sendMessage")
+        assert [r.host for r in calls] == ["api.telegram.org"]
+
+    def test_malformed_proxy_is_a_reported_error_never_a_direct_send(self, monkeypatch):
+        import notify
+        self._stub(monkeypatch, {"proxy_url": "http://127.0.0.1"})   # no port
+        touched = []
+        monkeypatch.setattr(notify.urllib.request, "urlopen",
+                            lambda *a, **k: touched.append("urlopen"))
+        monkeypatch.setattr(notify.urllib.request.OpenerDirector, "open",
+                            lambda *a, **k: touched.append("open"))
+        result = notify.send_message("probe")
+        assert result.status == "error", result
+        assert "proxy" in result.error
+        assert touched == []       # fail closed: no silent direct attempt

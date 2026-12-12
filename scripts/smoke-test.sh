@@ -79,20 +79,43 @@ conn.close()
         warn "$STUCK stuck running tasks (may need reset)"
     fi
 
-    # Check for failed tasks growth
-    FAILED_COUNT=$(loom_py -c "
-import sqlite3
-conn = sqlite3.connect('$DB')
-cur = conn.cursor()
-cur.execute(\"SELECT COUNT(*) FROM ingest_tasks WHERE status='failed'\")
-print(cur.fetchone()[0])
-conn.close()
-" 2>/dev/null || echo "ERROR")
-    if [ "$FAILED_COUNT" != "ERROR" ]; then
-        if [ "$FAILED_COUNT" -le 200 ]; then
-            pass "Failed tasks: $FAILED_COUNT (acceptable)"
+    # Check for failed tasks growth -- RECENT failures only.
+    # 'failed' tasks are PERMANENT failures: R5 keeps them and the DLQ never
+    # retries them, so the all-time count only grows. A fixed ceiling (200) on it
+    # warned every single day once the table held 317 -- while the pipeline had
+    # processed 18-56 tasks a day for a week without a single failure.
+    # scripts/ingest/queue_stats.py counts the failures inside a time window,
+    # the aged rest (reported, not hidden) and the failure rate.
+    FAILED_WINDOW_DAYS="$(loom_cfg smoke.failed_window_days 7)"
+    FAILED_RECENT_MAX="$(loom_cfg smoke.failed_recent_max 10)"
+    FAILED_PCT_MAX="$(loom_cfg smoke.failed_pct_max 25)"
+    _failed_is_int() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+    _failed_threshold() {
+        # _failed_threshold KEY VALUE MIN -- a threshold must be a whole number >= MIN
+        if ! _failed_is_int "$2" || [ "$2" -lt "$3" ]; then
+            fail "$1 must be a whole number >= $3, got '$2'"
+            return 1
+        fi
+        return 0
+    }
+    if _failed_threshold smoke.failed_window_days "$FAILED_WINDOW_DAYS" 1 &&
+        _failed_threshold smoke.failed_recent_max "$FAILED_RECENT_MAX" 0 &&
+        _failed_threshold smoke.failed_pct_max "$FAILED_PCT_MAX" 0; then
+        # Four integers: recent aged processed pct; anything else means "not read".
+        FAILED_STATS="$(loom_py "$SCRIPT_DIR/ingest/queue_stats.py" "$DB" --days "$FAILED_WINDOW_DAYS" 2>/dev/null)" || FAILED_STATS=""
+        read -r FAILED_RECENT FAILED_AGED FAILED_PROCESSED FAILED_PCT _ <<< "$FAILED_STATS" || true
+        if _failed_is_int "$FAILED_RECENT" && _failed_is_int "$FAILED_AGED" &&
+            _failed_is_int "$FAILED_PROCESSED" && _failed_is_int "$FAILED_PCT"; then
+            FAILED_NOTE=" ($FAILED_PCT% of $FAILED_PROCESSED processed, $FAILED_AGED aged, kept per R5)"
+            if [ "$FAILED_RECENT" -gt "$FAILED_RECENT_MAX" ]; then
+                warn "Failed tasks: $FAILED_RECENT in "$FAILED_WINDOW_DAYS"d, failed_recent_max=$FAILED_RECENT_MAX$FAILED_NOTE"
+            elif [ "$FAILED_PCT" -gt "$FAILED_PCT_MAX" ]; then
+                warn "Failed tasks: $FAILED_RECENT in "$FAILED_WINDOW_DAYS"d$FAILED_NOTE, failed_pct_max=$FAILED_PCT_MAX"
+            else
+                pass "Failed tasks: $FAILED_RECENT in "$FAILED_WINDOW_DAYS"d$FAILED_NOTE"
+            fi
         else
-            warn "Failed tasks: $FAILED_COUNT (growing, needs attention)"
+            warn "Failed tasks: queue stats unavailable (task-queue.db could not be read)"
         fi
     fi
 
@@ -345,12 +368,15 @@ echo "── Providers ──"
 # exit must become a WARNING — not an abort. Under `set -e` a bare assignment
 # from a failing command substitution kills the script right here, which used to
 # hide every check after this line (including the summary).
-PROBE_RESULT=$(loom_py "$SCRIPT_DIR/ingest/probe.py" mimo 2>&1) || true
+# 2026-12-12: no provider argument. probe.py resolves providers.default itself
+# (R1: one source of truth) -- a hardcoded provider probed one the pipeline had
+# not used since zai became the default, and warned about it every day.
+PROBE_RESULT=$(loom_py "$SCRIPT_DIR/ingest/probe.py" 2>&1) || true
 if echo "$PROBE_RESULT" | grep -q "^OK"; then
-    pass "Mimo: $PROBE_RESULT"
+    pass "Default provider: $PROBE_RESULT"
 else
     # Probe is advisory (ADR-002) — failure is a warning, not a blocker
-    warn "Mimo probe: $PROBE_RESULT (advisory per ADR-002)"
+    warn "Default provider probe: $PROBE_RESULT (advisory per ADR-002)"
 fi
 echo ""
 
@@ -367,19 +393,15 @@ fi
 
 # 5. API key availability (new — verifies auth path for all modules)
 echo "── Auth ──"
-AUTH_OK=$(loom_py -c "
-import sys; sys.path.insert(0, '$SCRIPT_DIR')
-from ingest.providers import resolve_api_key
-try:
-    key = resolve_api_key('xiaomimimo')
-    print('OK' if key else 'FAIL')
-except Exception as e:
-    print(f'FAIL: {e}')
-" 2>/dev/null)
-if [ "$AUTH_OK" = "OK" ]; then
-    pass "API key: xiaomimimo available"
+# 2026-12-12: ask probe.py --key for the DEFAULT provider's key profile (R1:
+# one source of truth). The old check hard-coded xiaomimimo -- a key the
+# pipeline has not needed since zai became providers.default -- and failed the
+# whole smoke test without it.
+KEY_RESULT=$(loom_py "$SCRIPT_DIR/ingest/probe.py" --key 2>&1) || true
+if echo "$KEY_RESULT" | grep -q "^OK"; then
+    pass "API key: $(printf '%s' "$KEY_RESULT" | sed 's/^OK //') available"
 else
-    fail "API key: xiaomimimo unavailable ($AUTH_OK)"
+    fail "Default provider API key unavailable ($KEY_RESULT)"
 fi
 echo ""
 

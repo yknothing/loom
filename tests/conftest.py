@@ -141,3 +141,14 @@ def _isolate_production_paths(tmp_path, monkeypatch):
             "test attempted a real network call (opener.open); stub it inside the test")
 
     monkeypatch.setattr(_ur.OpenerDirector, "open", _forbidden_open)
+
+    # 2026-12-12: the outbound proxy is machine config (network.proxy_url, read
+    # through netproxy). Tests start with NO configured proxy; a test that needs
+    # one sets it itself (the inner patch wins), so a developer's real proxy can
+    # never route a test's requests.
+    try:
+        import netproxy as _np
+    except ImportError:
+        _np = None
+    if _np is not None:
+        monkeypatch.setattr(_np, "_load_network_config", lambda: {}, raising=False)
